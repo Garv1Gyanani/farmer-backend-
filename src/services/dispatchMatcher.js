@@ -18,11 +18,24 @@ async function isBroadcastToAllProvidersEnabled() {
 async function getProviderMatchingCategoryIds(providerUserId, profile) {
   const categoryIds = new Set();
 
+  const rawCategories = [];
   if (profile && profile.primaryCategory && profile.primaryCategory.trim()) {
-    const rawCat = profile.primaryCategory.trim();
-    const catRegex = new RegExp(`^${escapeRegex(rawCat)}$`, 'i');
+    rawCategories.push(profile.primaryCategory.trim());
+  }
+  if (profile && Array.isArray(profile.serviceCategories)) {
+    for (const sc of profile.serviceCategories) {
+      if (sc && String(sc).trim()) {
+        rawCategories.push(String(sc).trim());
+      }
+    }
+  }
+
+  if (rawCategories.length > 0) {
+    const regexList = [...new Set(rawCategories.map((c) => c.toLowerCase()))].map(
+      (c) => new RegExp(`^${escapeRegex(c)}$`, 'i')
+    );
     const matchedCats = await Category.find({
-      $or: [{ name: catRegex }, { slug: catRegex }],
+      $or: [{ name: { $in: regexList } }, { slug: { $in: regexList } }],
       isActive: true,
     }).select('_id');
 
@@ -154,10 +167,14 @@ async function getMatchingOnlineProviderIdsForBooking(booking) {
 
   const orClauses = [];
   if (catName) {
-    orClauses.push({ primaryCategory: new RegExp(`^${escapeRegex(catName)}$`, 'i') });
+    const rx = new RegExp(`^${escapeRegex(catName)}$`, 'i');
+    orClauses.push({ primaryCategory: rx });
+    orClauses.push({ serviceCategories: rx });
   }
   if (catSlug) {
-    orClauses.push({ primaryCategory: new RegExp(`^${escapeRegex(catSlug)}$`, 'i') });
+    const rxSlug = new RegExp(`^${escapeRegex(catSlug)}$`, 'i');
+    orClauses.push({ primaryCategory: rxSlug });
+    orClauses.push({ serviceCategories: rxSlug });
   }
   if (ownedInCat.length > 0) {
     orClauses.push({ userId: { $in: ownedInCat } });

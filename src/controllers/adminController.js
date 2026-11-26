@@ -519,6 +519,12 @@ const getProvidersList = async (req, res, next) => {
           contractorId: p.contractorId,
           enterpriseName: p.enterpriseName,
           primaryCategory: p.primaryCategory,
+          serviceCategories:
+            Array.isArray(p.serviceCategories) && p.serviceCategories.length > 0
+              ? p.serviceCategories
+              : p.primaryCategory
+              ? [p.primaryCategory]
+              : [],
           serviceTags: p.serviceTags,
           isOnline: p.isOnline,
           coverageRadiusKm: p.coverageRadiusKm,
@@ -1134,6 +1140,30 @@ const reviewServiceApproval = async (req, res, next) => {
     }
 
     await service.save();
+
+    if (approvalStatus === 'approved' && service.providerId) {
+      const catName = service.category?.name ? String(service.category.name).trim() : '';
+      const docUrls = Array.isArray(service.supportingDocuments)
+        ? service.supportingDocuments.map((d) => d.fileUrl).filter(Boolean)
+        : [];
+      if (catName) {
+        await ProviderProfile.updateOne(
+          { userId: service.providerId },
+          { $addToSet: { serviceCategories: catName } }
+        );
+      }
+      if (docUrls.length > 0) {
+        await ProviderProfile.updateOne(
+          { userId: service.providerId },
+          {
+            $set: {
+              'kycDocuments.$[doc].status': 'approved',
+            },
+          },
+          { arrayFilters: [{ 'doc.fileUrl': { $in: docUrls } }] }
+        );
+      }
+    }
 
     await AuditLog.create({
       adminId: req.user._id,

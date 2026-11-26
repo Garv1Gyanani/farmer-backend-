@@ -22,6 +22,7 @@ const providerKycDocSchema = new mongoose.Schema({
     default: 'identity_proof',
   },
   title: { type: String, default: '' },
+  categoryName: { type: String, default: '' },
   fileUrl: { type: String, required: true },
   status: {
     type: String,
@@ -58,6 +59,7 @@ const providerProfileSchema = new mongoose.Schema(
       type: String,
       default: 'Harvesting & Mechanization',
     },
+    serviceCategories: [{ type: String }],
     serviceTags: [{ type: String }],
     baseDepotLocation: {
       type: { type: String, enum: ['Point'], default: 'Point' },

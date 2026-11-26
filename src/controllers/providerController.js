@@ -1,6 +1,7 @@
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
 const ProviderProfile = require('../models/ProviderProfile');
+const Category = require('../models/Category');
 const Service = require('../models/Service');
 const Booking = require('../models/Booking');
 const Wallet = require('../models/Wallet');
@@ -851,6 +852,7 @@ const submitProviderOnboarding = async (req, res, next) => {
       emailAddress,
       businessName,
       serviceCategory,
+      serviceCategories,
       serviceTags,
       serviceDetails,
       baseLocation,
@@ -863,6 +865,8 @@ const submitProviderOnboarding = async (req, res, next) => {
       equipmentRcFileUrl,
       bankPassbookFileName,
       bankPassbookFileUrl,
+      additionalDocuments,
+      serviceDocuments,
     } = req.body;
 
     const user = await User.findById(req.user._id);
@@ -905,6 +909,32 @@ const submitProviderOnboarding = async (req, res, next) => {
       });
     }
 
+    const rawExtraDocs = Array.isArray(additionalDocuments)
+      ? additionalDocuments
+      : Array.isArray(serviceDocuments)
+      ? serviceDocuments
+      : [];
+    for (const d of rawExtraDocs) {
+      if (d && d.fileUrl && String(d.fileUrl).trim()) {
+        kycDocuments.push({
+          type: d.type ? String(d.type).trim() : 'service_document',
+          title: (d.title || d.name || 'Service Supporting Document').toString().trim(),
+          categoryName: d.categoryName ? String(d.categoryName).trim() : '',
+          fileUrl: String(d.fileUrl).trim(),
+          status: 'pending',
+          uploadedAt: new Date(),
+        });
+      }
+    }
+
+    const normalizedCategories =
+      Array.isArray(serviceCategories) && serviceCategories.length > 0
+        ? [...new Set(serviceCategories.map((c) => String(c).trim()).filter(Boolean))]
+        : serviceCategory && String(serviceCategory).trim()
+        ? [String(serviceCategory).trim()]
+        : [];
+    const primaryCatValue = normalizedCategories[0] || serviceCategory || 'Harvesting & Mechanization';
+
     // Build machinery fleet items based on counts
     const machineryFleet = [];
     const tCount = Number(tractorCount) || 0;
@@ -939,7 +969,8 @@ const submitProviderOnboarding = async (req, res, next) => {
         userId: user._id,
         contractorId,
         enterpriseName: businessName || `${user.name} Agri Services`,
-        primaryCategory: serviceCategory || 'Harvesting & Mechanization',
+        primaryCategory: primaryCatValue,
+        serviceCategories: normalizedCategories.length > 0 ? normalizedCategories : [primaryCatValue],
         serviceTags: Array.isArray(serviceTags) ? serviceTags : [],
         coverageRadiusKm: Number(coverageRadiusKm) || 25,
         isOnline: false,
@@ -949,7 +980,15 @@ const submitProviderOnboarding = async (req, res, next) => {
       });
     } else {
       if (businessName) profile.enterpriseName = businessName;
-      if (serviceCategory) profile.primaryCategory = serviceCategory;
+      if (normalizedCategories.length > 0) {
+        profile.primaryCategory = primaryCatValue;
+        profile.serviceCategories = normalizedCategories;
+      } else if (serviceCategory) {
+        profile.primaryCategory = serviceCategory;
+        if (!Array.isArray(profile.serviceCategories) || profile.serviceCategories.length === 0) {
+          profile.serviceCategories = [serviceCategory];
+        }
+      }
       if (Array.isArray(serviceTags) && serviceTags.length > 0) profile.serviceTags = serviceTags;
       if (coverageRadiusKm) profile.coverageRadiusKm = Number(coverageRadiusKm);
       if (machineryFleet.length > 0) profile.machineryFleet = machineryFleet;
@@ -1008,6 +1047,8 @@ const submitKycDocumentsLater = async (req, res, next) => {
       equipmentRcFileUrl,
       bankPassbookFileName,
       bankPassbookFileUrl,
+      additionalDocuments,
+      serviceDocuments,
     } = req.body;
 
     const profile = await ProviderProfile.findOne({ userId: req.user._id });
@@ -1037,6 +1078,24 @@ const submitKycDocumentsLater = async (req, res, next) => {
     addOrUpdateDoc('identity_proof', identityDocName || 'Identity Document', identityDocUrl);
     addOrUpdateDoc('machinery_rc', equipmentRcFileName || 'Equipment RC', equipmentRcFileUrl);
     addOrUpdateDoc('bank_passbook', bankPassbookFileName || 'Bank Passbook', bankPassbookFileUrl);
+
+    const lateExtraDocs = Array.isArray(additionalDocuments)
+      ? additionalDocuments
+      : Array.isArray(serviceDocuments)
+      ? serviceDocuments
+      : [];
+    for (const d of lateExtraDocs) {
+      if (d && d.fileUrl && String(d.fileUrl).trim()) {
+        profile.kycDocuments.push({
+          type: d.type ? String(d.type).trim() : 'service_document',
+          title: (d.title || d.name || 'Service Supporting Document').toString().trim(),
+          categoryName: d.categoryName ? String(d.categoryName).trim() : '',
+          fileUrl: String(d.fileUrl).trim(),
+          status: 'pending',
+          uploadedAt: new Date(),
+        });
+      }
+    }
 
     profile.kycStatus = 'pending';
     await profile.save();
@@ -1107,6 +1166,8 @@ const createProviderService = async (req, res, next) => {
       availableHours,
       specifications,
       imageUrl,
+      supportingDocuments,
+      additionalDocuments,
     } = req.body;
 
     if (!title || !category || !basePrice || !machineryType) {
@@ -1130,6 +1191,22 @@ const createProviderService = async (req, res, next) => {
         message: 'Please upload your KYC documents (Aadhaar Card, Machinery RC, Bank Passbook) before adding services.',
       });
     }
+
+    const rawSupportingDocs = Array.isArray(supportingDocuments)
+      ? supportingDocuments
+      : Array.isArray(additionalDocuments)
+      ? additionalDocuments
+      : [];
+    const sanitizedSupportingDocs = rawSupportingDocs
+      .filter((d) => d && d.fileUrl && String(d.fileUrl).trim())
+      .map((d) => ({
+        title: (d.title || d.name || 'Service Document').toString().trim(),
+        fileUrl: String(d.fileUrl).trim(),
+        uploadedAt: new Date(),
+      }));
+
+    const categoryDoc = await Category.findById(category).select('name').lean();
+    const categoryLabel = categoryDoc?.name ? String(categoryDoc.name).trim() : '';
 
     const service = await Service.create({
       title: title.trim(),
@@ -1156,11 +1233,27 @@ const createProviderService = async (req, res, next) => {
       providerName: profile.enterpriseName || req.user.name,
       operatingArea: profile.coverageRadiusKm ? `${profile.coverageRadiusKm} km radius` : '',
       imageUrl: imageUrl || '',
+      supportingDocuments: sanitizedSupportingDocs,
       rating: 0,
       reviewsCount: 0,
       badgeTag: '',
       nextSlot: '',
     });
+
+    if (sanitizedSupportingDocs.length > 0) {
+      profile.kycDocuments = profile.kycDocuments || [];
+      for (const sd of sanitizedSupportingDocs) {
+        profile.kycDocuments.push({
+          type: 'service_document',
+          title: sd.title,
+          categoryName: categoryLabel,
+          fileUrl: sd.fileUrl,
+          status: 'pending',
+          uploadedAt: new Date(),
+        });
+      }
+      await profile.save();
+    }
 
     const populatedService = await Service.findById(service._id).populate('category');
 
@@ -1169,6 +1262,7 @@ const createProviderService = async (req, res, next) => {
       title: service.title,
       providerName: populatedService.providerName,
       basePrice: service.basePrice,
+      documentsCount: sanitizedSupportingDocs.length,
       createdAt: service.createdAt,
     });
 

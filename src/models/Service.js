@@ -94,6 +94,13 @@ const serviceSchema = new mongoose.Schema(
       default: '',
     },
     galleryUrls: [{ type: String }],
+    supportingDocuments: [
+      {
+        title: { type: String, required: true, trim: true },
+        fileUrl: { type: String, required: true },
+        uploadedAt: { type: Date, default: Date.now },
+      },
+    ],
     isFeatured: {
       type: Boolean,
       default: false,
