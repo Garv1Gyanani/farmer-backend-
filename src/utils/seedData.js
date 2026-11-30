@@ -122,7 +122,7 @@ const seedData = async () => {
         category: catMap.get('land-preparation'),
         description: 'Laser leveling machine that flattens your land evenly. Saves water, saves pump time, and helps crops grow better.',
         machineryType: 'Laser Land Leveler',
-        pricingModel: 'per_acre',
+        pricingModel: 'per_hour',
         basePrice: 950,
         minUnits: 2,
         specifications: {
@@ -142,7 +142,7 @@ const seedData = async () => {
         category: catMap.get('land-preparation'),
         description: 'Breaks hard soil clods and prepares smooth soft soil bed in a single pass for easy seed sowing.',
         machineryType: 'Rotavator',
-        pricingModel: 'per_acre',
+        pricingModel: 'per_hour',
         basePrice: 1200,
         minUnits: 1,
         specifications: {
@@ -162,7 +162,7 @@ const seedData = async () => {
         category: catMap.get('crop-protection'),
         description: 'Fast drone spraying for quick and even medicine spray across crops without stepping on or harming the soil.',
         machineryType: 'Agri-Drone Sprayer',
-        pricingModel: 'per_acre',
+        pricingModel: 'per_hour',
         basePrice: 450,
         minUnits: 2,
         specifications: {
@@ -182,7 +182,7 @@ const seedData = async () => {
         category: catMap.get('sowing-seeding'),
         description: 'Cuts standing stubble and sows wheat seeds at the exact same time. Saves work and prevents stubble burning.',
         machineryType: 'Precision Seed Drill',
-        pricingModel: 'per_acre',
+        pricingModel: 'per_hour',
         basePrice: 1600,
         minUnits: 2,
         specifications: {
@@ -202,7 +202,7 @@ const seedData = async () => {
         category: catMap.get('harvesting'),
         description: 'Harvests, threshes, and cleans your grain cleanly in one fast run. Works smoothly even in wet soil.',
         machineryType: 'Combine Harvester',
-        pricingModel: 'per_acre',
+        pricingModel: 'per_hour',
         basePrice: 2400,
         minUnits: 2,
         specifications: {
@@ -222,7 +222,7 @@ const seedData = async () => {
         category: catMap.get('post-harvest'),
         description: 'Packs loose crop straw and stubble into tight rectangular blocks for quick and easy transport.',
         machineryType: 'Baler / Straw Reaper',
-        pricingModel: 'per_acre',
+        pricingModel: 'per_hour',
         basePrice: 850,
         minUnits: 3,
         specifications: {
@@ -242,7 +242,7 @@ const seedData = async () => {
         category: catMap.get('soil-testing'),
         description: 'Soil test for nutrition, health, and fertilizer advice so you give only what your field truly needs.',
         machineryType: 'Soil Testing Lab Kit',
-        pricingModel: 'per_acre',
+        pricingModel: 'per_hour',
         basePrice: 600,
         minUnits: 1,
         specifications: {

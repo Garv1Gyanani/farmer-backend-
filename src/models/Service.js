@@ -24,7 +24,7 @@ const serviceSchema = new mongoose.Schema(
     pricingModel: {
       type: String,
       enum: ['per_acre', 'per_hour', 'flat'],
-      default: 'per_acre',
+      default: 'per_hour',
     },
     basePrice: {
       type: Number,
