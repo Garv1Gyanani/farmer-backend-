@@ -22,6 +22,12 @@ const {
   broadcastBookingUpdate,
 } = require('../services/notificationService');
 const { settleBooking, refundBooking } = require('../services/bookingSettlement');
+const {
+  getBookingScheduledStart,
+  getTrackingStartsAt,
+  isTrackingWindowOpen,
+  computeLiveDistanceAndEta,
+} = require('../utils/trackingWindow');
 
 // Helper to generate 4-digit OTP
 const generateStartOtp = () => {
@@ -527,18 +533,62 @@ const getBookingDetails = async (req, res, next) => {
 const getLiveTracking = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const booking = await Booking.findById(id).select('bookingNumber status liveTracking parcelDetails providerId');
+    const booking = await Booking.findById(id)
+      .select('bookingNumber status scheduledDate timeSlot liveTracking parcelDetails providerId preStartTrackingNotified')
+      .populate('providerId', 'name phone avatarUrl');
 
     if (!booking) {
       return res.status(404).json({ success: false, message: 'Booking not found.' });
     }
 
+    const scheduledStartAt = getBookingScheduledStart(booking);
+    const trackingStartsAt = getTrackingStartsAt(booking);
+    const trackingWindowOpen = isTrackingWindowOpen(booking);
+
+    const liveTracking = booking.liveTracking ? booking.liveTracking.toObject() : {};
+    const destCoords = booking.parcelDetails?.location?.coordinates;
+
+    if (
+      trackingWindowOpen &&
+      Number.isFinite(liveTracking.latitude) &&
+      Number.isFinite(liveTracking.longitude) &&
+      Array.isArray(destCoords) &&
+      destCoords.length >= 2 &&
+      (liveTracking.distanceKm == null || liveTracking.etaMinutes == null)
+    ) {
+      const est = await computeLiveDistanceAndEta(
+        booking._id,
+        liveTracking.latitude,
+        liveTracking.longitude,
+        destCoords
+      );
+      liveTracking.distanceKm = est.distanceKm;
+      liveTracking.etaMinutes = est.etaMinutes;
+      liveTracking.estimatedArrival = est.estimatedArrival;
+    }
+
+    const providerDoc =
+      booking.providerId && typeof booking.providerId === 'object' ? booking.providerId : null;
+
     res.status(200).json({
       success: true,
       bookingNumber: booking.bookingNumber,
       status: booking.status,
-      liveTracking: booking.liveTracking,
-      destination: booking.parcelDetails.location,
+      scheduledDate: booking.scheduledDate,
+      timeSlot: booking.timeSlot,
+      scheduledStartAt,
+      trackingStartsAt,
+      trackingWindowOpen,
+      liveTracking,
+      destination: booking.parcelDetails?.location || null,
+      provider: providerDoc
+        ? {
+            id: providerDoc._id,
+            name: providerDoc.name || '',
+            phone: providerDoc.phone || '',
+            avatarUrl: providerDoc.avatarUrl || '',
+          }
+        : null,
     });
   } catch (error) {
     next(error);

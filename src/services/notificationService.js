@@ -21,6 +21,7 @@ const EVENTS = Object.freeze({
   COMPLETION_CONFIRMED: 'completion_confirmed',
   BOOKING_CANCELLED: 'booking_cancelled',
   BOOKING_REASSIGNED: 'booking_reassigned',
+  TRACKING_WINDOW_OPENED: 'tracking_window_opened',
 });
 
 /**

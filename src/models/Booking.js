@@ -146,9 +146,12 @@ const bookingSchema = new mongoose.Schema(
       longitude: { type: Number, default: 75.8573 },
       heading: { type: Number, default: 0 },
       speed: { type: Number, default: 0 },
+      distanceKm: { type: Number, default: null },
+      etaMinutes: { type: Number, default: null },
       estimatedArrival: { type: Date },
       updatedAt: { type: Date, default: Date.now },
     },
+    preStartTrackingNotified: { type: Boolean, default: false },
     completionSignoff: {
       acreageWorked: { type: Number },
       operatorNotes: { type: String, default: '' },

@@ -26,6 +26,12 @@ const {
   buildPendingDispatchQuery,
   canProviderAcceptBooking,
 } = require('../services/dispatchMatcher');
+const {
+  getBookingScheduledStart,
+  getTrackingStartsAt,
+  isTrackingWindowOpen,
+  computeLiveDistanceAndEta,
+} = require('../utils/trackingWindow');
 
 // Provider Dashboard
 const getProviderDashboard = async (req, res, next) => {
@@ -201,11 +207,19 @@ const getJobs = async (req, res, next) => {
       .populate('farmerId', 'name phone avatarUrl')
       .sort({ createdAt: -1 });
 
+    const enrichedJobs = jobs.map((doc) => {
+      const obj = doc.toObject();
+      obj.scheduledStartAt = getBookingScheduledStart(doc);
+      obj.trackingStartsAt = getTrackingStartsAt(doc);
+      obj.trackingWindowOpen = isTrackingWindowOpen(doc);
+      return obj;
+    });
+
     res.status(200).json({
       success: true,
       isOnline,
-      count: jobs.length,
-      jobs,
+      count: enrichedJobs.length,
+      jobs: enrichedJobs,
     });
   } catch (error) {
     next(error);
@@ -1402,6 +1416,78 @@ const respondExtensionRequest = async (req, res, next) => {
   }
 };
 
+// Update Provider Live GPS Location for an assigned / in_progress booking
+const updateJobLiveLocation = async (req, res, next) => {
+  try {
+    const { bookingId } = req.params;
+    const lat = Number(req.body.latitude);
+    const lng = Number(req.body.longitude);
+    const heading = Number(req.body.heading) || 0;
+    const speed = Number(req.body.speed) || 0;
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid latitude and longitude coordinates are required.',
+      });
+    }
+
+    const booking = await Booking.findOne({ _id: bookingId, providerId: req.user._id });
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'Assigned booking not found.' });
+    }
+
+    if (![STATUS.ACCEPTED, STATUS.IN_PROGRESS].includes(booking.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Live GPS sharing is not active for status "${booking.status}".`,
+      });
+    }
+
+    const destCoords = booking.parcelDetails?.location?.coordinates;
+    const est = await computeLiveDistanceAndEta(booking._id, lat, lng, destCoords);
+    const updatedAt = new Date();
+
+    booking.liveTracking = {
+      latitude: lat,
+      longitude: lng,
+      heading,
+      speed,
+      distanceKm: est.distanceKm,
+      etaMinutes: est.etaMinutes,
+      estimatedArrival: est.estimatedArrival,
+      updatedAt,
+    };
+    await booking.save();
+
+    const payload = {
+      bookingId: String(booking._id),
+      bookingNumber: booking.bookingNumber,
+      providerId: String(req.user._id),
+      status: booking.status,
+      latitude: lat,
+      longitude: lng,
+      heading,
+      speed,
+      distanceKm: est.distanceKm,
+      etaMinutes: est.etaMinutes,
+      estimatedArrival: est.estimatedArrival,
+      updatedAt,
+    };
+
+    emitToBooking(String(booking._id), 'machinery_location_changed', payload);
+    emitToRole('admin', 'machinery_location_changed', payload);
+
+    res.status(200).json({
+      success: true,
+      liveTracking: booking.liveTracking,
+      trackingWindowOpen: isTrackingWindowOpen(booking),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getProviderDashboard,
   toggleOnlineStatus,
@@ -1426,4 +1512,5 @@ module.exports = {
   getMyServices,
   deleteProviderService,
   respondExtensionRequest,
+  updateJobLiveLocation,
 };
