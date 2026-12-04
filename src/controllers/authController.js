@@ -198,17 +198,28 @@ const register = async (req, res, next) => {
       const randomSuffix = Math.floor(1000 + Math.random() * 9000);
       const agentCode = `AG-${randomSuffix}`;
 
+      let initialClusters = [];
+      if (village && village.trim()) {
+        const escaped = village.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const alreadyAssigned = await AgentProfile.findOne({
+          'coverageClusters.villageName': { $regex: new RegExp(`^${escaped}$`, 'i') },
+        });
+        if (!alreadyAssigned) {
+          initialClusters = [
+            {
+              villageName: village.trim(),
+              tehsil: tehsilBlock || '',
+              district: district || '',
+              farmerCount: 0,
+            },
+          ];
+        }
+      }
+
       profile = await AgentProfile.create({
         userId: user._id,
         agentCode,
-        coverageClusters: [
-          {
-            villageName: village || 'Nabha Central',
-            tehsil: tehsilBlock || 'Nabha',
-            district: district || 'Patiala',
-            farmerCount: 0,
-          },
-        ],
+        coverageClusters: initialClusters,
       });
     } else if (role === 'provider') {
       const randomSuffix = Math.floor(10000 + Math.random() * 90000);
@@ -565,7 +576,7 @@ const verifyOtp = async (req, res, next) => {
         profile = await AgentProfile.create({
           userId: user._id,
           agentCode,
-          coverageClusters: [{ villageName: 'Amber Tehsil', district: 'Jaipur', farmerCount: 0 }],
+          coverageClusters: [],
           kycStatus: 'approved',
         });
       }

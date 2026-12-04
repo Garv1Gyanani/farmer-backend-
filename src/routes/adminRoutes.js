@@ -42,6 +42,7 @@ const {
   sendAdminNotification,
   getAdminNotificationHistory,
   getReferralAnalytics,
+  getRoleAnalytics,
 } = require('../controllers/adminController');
 const { protect, authorize } = require('../middleware/authMiddleware');
 
@@ -60,7 +61,8 @@ router.put('/settings/booking-config', updateBookingConfig);
 router.post('/notifications/send', sendAdminNotification);
 router.get('/notifications/history', getAdminNotificationHistory);
 
-// Referral Analytics & Agent Performance Tracking
+// Cross-role & Referral Analytics
+router.get('/analytics/roles', getRoleAnalytics);
 router.get('/referrals/analytics', getReferralAnalytics);
 
 router.get('/verification/queue', getVerificationQueue);

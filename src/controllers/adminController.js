@@ -1920,6 +1920,67 @@ const getCommissionRecords = async (req, res, next) => {
 };
 
 // 26. Onboard Agent
+const normalizeVillageList = (villages) => {
+  if (villages === undefined || villages === null) return [];
+  const rawList = Array.isArray(villages)
+    ? villages
+    : typeof villages === 'string'
+      ? villages.split(',')
+      : [villages];
+
+  const seen = new Set();
+  const normalized = [];
+  for (const item of rawList) {
+    const vName = (typeof item === 'string' ? item : item?.villageName || '').trim();
+    if (!vName) continue;
+    const key = vName.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      normalized.push({
+        villageName: vName,
+        district: typeof item === 'object' && item?.district ? String(item.district).trim() : '',
+      });
+    }
+  }
+  return normalized;
+};
+
+const findVillageConflictAgent = async (villageName, excludeUserId = null) => {
+  const escaped = String(villageName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const query = {
+    'coverageClusters.villageName': { $regex: new RegExp(`^${escaped}$`, 'i') },
+  };
+  if (excludeUserId) {
+    query.userId = { $ne: excludeUserId };
+  }
+  const conflictProfile = await AgentProfile.findOne(query).populate(
+    'userId',
+    'name phone email status createdAt'
+  );
+  if (!conflictProfile || !conflictProfile.userId) return null;
+
+  const matchedCluster = conflictProfile.coverageClusters.find(
+    (c) => c.villageName.trim().toLowerCase() === villageName.trim().toLowerCase()
+  );
+
+  return {
+    villageName: matchedCluster?.villageName || villageName.trim(),
+    agent: {
+      _id: conflictProfile.userId._id,
+      name: conflictProfile.userId.name,
+      phone: conflictProfile.userId.phone,
+      email: conflictProfile.userId.email || '',
+      status: conflictProfile.userId.status,
+      agentCode: conflictProfile.agentCode,
+      kycStatus: conflictProfile.kycStatus,
+      totalReferredFarmers: conflictProfile.totalReferredFarmers || 0,
+      activeFarmersCount: conflictProfile.activeFarmersCount || 0,
+      coverageClusters: conflictProfile.coverageClusters || [],
+    },
+    profileDoc: conflictProfile,
+  };
+};
+
 const createAgent = async (req, res, next) => {
   try {
     const {
@@ -1927,13 +1988,23 @@ const createAgent = async (req, res, next) => {
       phone,
       email,
       password = 'Password@123',
-      villages = ['Samrala Rural', 'Machhiwara Hub'],
-      district = 'Ludhiana',
+      villages = [],
+      district = 'Jaipur',
       kycStatus = 'approved',
+      reassignFromAgent = false,
     } = req.body;
 
     if (!name || !phone) {
       return res.status(400).json({ success: false, message: 'Agent name and phone number are required.' });
+    }
+
+    const parsedVillages = normalizeVillageList(villages);
+    if (parsedVillages.length > 1) {
+      return res.status(400).json({
+        success: false,
+        code: 'ONE_AGENT_ONE_VILLAGE',
+        message: 'One agent can only be assigned one village.',
+      });
     }
 
     const cleanPhone = phone.trim().startsWith('+91') ? phone.trim() : `+91${phone.trim().replace(/^0+/, '')}`;
@@ -1941,6 +2012,29 @@ const createAgent = async (req, res, next) => {
     const existing = await User.findOne({ phone: cleanPhone });
     if (existing) {
       return res.status(400).json({ success: false, message: `User with phone ${cleanPhone} already exists.` });
+    }
+
+    let conflict = null;
+    if (parsedVillages.length === 1) {
+      conflict = await findVillageConflictAgent(parsedVillages[0].villageName);
+      if (conflict && !reassignFromAgent) {
+        return res.status(409).json({
+          success: false,
+          code: 'VILLAGE_ALREADY_ASSIGNED',
+          message: `Village "${conflict.villageName}" is already assigned to agent ${conflict.agent.name} (${conflict.agent.agentCode}).`,
+          conflict: {
+            villageName: conflict.villageName,
+            agent: conflict.agent,
+          },
+        });
+      }
+    }
+
+    if (conflict && reassignFromAgent) {
+      conflict.profileDoc.coverageClusters = conflict.profileDoc.coverageClusters.filter(
+        (c) => c.villageName.trim().toLowerCase() !== parsedVillages[0].villageName.toLowerCase()
+      );
+      await conflict.profileDoc.save();
     }
 
     const user = await User.create({
@@ -1955,9 +2049,9 @@ const createAgent = async (req, res, next) => {
 
     const agentCode = `AG-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    const coverageClusters = (Array.isArray(villages) ? villages : [villages]).map((v) => ({
-      villageName: typeof v === 'string' ? v.trim() : v.villageName,
-      district,
+    const coverageClusters = parsedVillages.map((v) => ({
+      villageName: v.villageName,
+      district: v.district || district,
       farmerCount: 0,
     }));
 
@@ -2006,11 +2100,48 @@ const createAgent = async (req, res, next) => {
 const updateAgent = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, phone, email, status, kycStatus, villages, district } = req.body;
+    const { name, phone, email, status, kycStatus, villages, district, reassignFromAgent = false } = req.body;
 
     const user = await User.findById(id);
     if (!user || user.role !== 'agent') {
       return res.status(404).json({ success: false, message: 'Agent not found.' });
+    }
+
+    let profile = await AgentProfile.findOne({ userId: user._id });
+
+    let parsedVillages = null;
+    let conflict = null;
+    if (villages !== undefined) {
+      parsedVillages = normalizeVillageList(villages);
+      if (parsedVillages.length > 1) {
+        return res.status(400).json({
+          success: false,
+          code: 'ONE_AGENT_ONE_VILLAGE',
+          message: 'One agent can only be assigned one village.',
+        });
+      }
+
+      if (parsedVillages.length === 1) {
+        conflict = await findVillageConflictAgent(parsedVillages[0].villageName, user._id);
+        if (conflict && !reassignFromAgent) {
+          return res.status(409).json({
+            success: false,
+            code: 'VILLAGE_ALREADY_ASSIGNED',
+            message: `Village "${conflict.villageName}" is already assigned to agent ${conflict.agent.name} (${conflict.agent.agentCode}).`,
+            conflict: {
+              villageName: conflict.villageName,
+              agent: conflict.agent,
+            },
+          });
+        }
+      }
+    }
+
+    if (conflict && reassignFromAgent) {
+      conflict.profileDoc.coverageClusters = conflict.profileDoc.coverageClusters.filter(
+        (c) => c.villageName.trim().toLowerCase() !== parsedVillages[0].villageName.toLowerCase()
+      );
+      await conflict.profileDoc.save();
     }
 
     if (name) user.name = name.trim();
@@ -2022,27 +2153,17 @@ const updateAgent = async (req, res, next) => {
     if (status) user.status = status;
     await user.save();
 
-    let profile = await AgentProfile.findOne({ userId: user._id });
     if (profile) {
       if (kycStatus) profile.kycStatus = kycStatus;
-      if (villages) {
-        const rawList = Array.isArray(villages)
-          ? villages
-          : typeof villages === 'string'
-            ? villages.split(',').map((s) => s.trim()).filter(Boolean)
-            : [villages];
-
-        profile.coverageClusters = rawList.map((v) => {
-          const vName = typeof v === 'string' ? v.trim() : (v.villageName || '').trim();
+      if (parsedVillages !== null) {
+        profile.coverageClusters = parsedVillages.map((v) => {
           const existing = profile.coverageClusters.find(
-            (c) => c.villageName.toLowerCase() === vName.toLowerCase()
+            (c) => c.villageName.toLowerCase() === v.villageName.toLowerCase()
           );
           return {
-            villageName: vName,
+            villageName: v.villageName,
             district:
-              typeof v === 'object' && v.district
-                ? v.district
-                : district || profile.coverageClusters[0]?.district || 'Jaipur',
+              v.district || district || profile.coverageClusters[0]?.district || 'Jaipur',
             farmerCount: existing ? existing.farmerCount : 0,
             isVisited: existing ? existing.isVisited : false,
             visited: existing ? existing.visited : false,
@@ -2724,7 +2845,586 @@ const getReferralAnalytics = async (req, res, next) => {
   }
 };
 
+const ROLE_ANALYTICS_RANGE_DAYS = {
+  '7d': 7,
+  '30d': 30,
+  '90d': 90,
+  all: null,
+};
+
+const summarizeRoleAccountStatus = (users = []) => {
+  let active = 0;
+  let pending = 0;
+  let suspendedOrRejected = 0;
+
+  users.forEach((u) => {
+    if (u.status === 'active') active += 1;
+    else if (u.status === 'pending_verification' || u.status === 'pending') pending += 1;
+    else suspendedOrRejected += 1;
+  });
+
+  return {
+    total: users.length,
+    active,
+    pending,
+    suspendedOrRejected,
+  };
+};
+
+const buildMonthlyRoleSeries = (farmerUsers, agentUsers, providerUsers, allBookings) => {
+  const now = new Date();
+  const buckets = [];
+  const bucketMap = new Map();
+  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  for (let offset = 5; offset >= 0; offset -= 1) {
+    const d = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const entry = {
+      key,
+      label: `${monthNames[d.getMonth()]} '${String(d.getFullYear()).slice(-2)}`,
+      farmers: 0,
+      agents: 0,
+      providers: 0,
+      bookings: 0,
+      gmv: 0,
+    };
+    buckets.push(entry);
+    bucketMap.set(key, entry);
+  }
+
+  const getKey = (dt) => {
+    if (!dt) return null;
+    const d = new Date(dt);
+    if (Number.isNaN(d.getTime())) return null;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  };
+
+  farmerUsers.forEach((u) => {
+    const b = bucketMap.get(getKey(u.createdAt));
+    if (b) b.farmers += 1;
+  });
+  agentUsers.forEach((u) => {
+    const b = bucketMap.get(getKey(u.createdAt));
+    if (b) b.agents += 1;
+  });
+  providerUsers.forEach((u) => {
+    const b = bucketMap.get(getKey(u.createdAt));
+    if (b) b.providers += 1;
+  });
+  allBookings.forEach((bk) => {
+    const b = bucketMap.get(getKey(bk.createdAt));
+    if (b) {
+      b.bookings += 1;
+      if (bk.status !== 'cancelled' && bk.status !== 'rejected') {
+        b.gmv += bk.pricing?.totalAmount || 0;
+      }
+    }
+  });
+
+  return buckets;
+};
+
+// Cross-Role Analytics (Farmers, Field Agents, Service Providers)
+const getRoleAnalytics = async (req, res, next) => {
+  try {
+    const rangeKey = ROLE_ANALYTICS_RANGE_DAYS[req.query.range] !== undefined ? req.query.range : '30d';
+    const rangeDays = ROLE_ANALYTICS_RANGE_DAYS[rangeKey];
+    const cutoffDate = rangeDays ? new Date(Date.now() - rangeDays * 24 * 60 * 60 * 1000) : null;
+    const isInRange = (dt) => !cutoffDate || (dt && new Date(dt) >= cutoffDate);
+
+    const [
+      allUsers,
+      farmerProfiles,
+      agentProfiles,
+      providerProfiles,
+      allBookings,
+      commissionRecords,
+      payoutRequests,
+      wallets,
+      soilReports,
+    ] = await Promise.all([
+      User.find({ role: { $in: ['farmer', 'agent', 'provider'] } })
+        .select('name phone email role status createdAt')
+        .lean(),
+      FarmerProfile.find()
+        .select('userId farmName totalLandSize landUnit village district kycStatus referredByAgentId createdAt')
+        .lean(),
+      AgentProfile.find()
+        .select('userId agentCode kycStatus coverageClusters totalReferredFarmers activeFarmersCount createdAt')
+        .lean(),
+      ProviderProfile.find()
+        .select('userId contractorId enterpriseName primaryCategory serviceCategories isOnline coverageRadiusKm machineryFleet metrics kycStatus createdAt')
+        .lean(),
+      Booking.find()
+        .select('farmerId providerId agentId status pricing payment completionSignoff rejections parcelDetails createdAt')
+        .lean(),
+      CommissionRecord.find().select('agentId farmerId bookingId commissionAmount status createdAt').lean(),
+      PayoutRequest.find().select('userId userRole amount status createdAt').lean(),
+      Wallet.find().select('userId balance pendingBalance vestedBalance totalEarned').lean(),
+      SoilReport.find().select('farmerId createdAt').lean(),
+    ]);
+
+    const farmerUsers = allUsers.filter((u) => u.role === 'farmer');
+    const agentUsers = allUsers.filter((u) => u.role === 'agent');
+    const providerUsers = allUsers.filter((u) => u.role === 'provider');
+
+    const walletMap = new Map(wallets.map((w) => [w.userId.toString(), w]));
+    const farmerProfileMap = new Map(farmerProfiles.map((p) => [p.userId.toString(), p]));
+    const agentProfileMap = new Map(agentProfiles.map((p) => [p.userId.toString(), p]));
+    const providerProfileMap = new Map(providerProfiles.map((p) => [p.userId.toString(), p]));
+
+    const rangedBookings = allBookings.filter((b) => isInRange(b.createdAt));
+    const rangedCommissions = commissionRecords.filter((c) => isInRange(c.createdAt));
+    const rangedPayouts = payoutRequests.filter((p) => isInRange(p.createdAt));
+    const rangedSoilReports = soilReports.filter((r) => isInRange(r.createdAt));
+
+    // --- 1. Cross-Role Overview ---
+    const farmerAccountStats = summarizeRoleAccountStatus(farmerUsers);
+    const agentAccountStats = summarizeRoleAccountStatus(agentUsers);
+    const providerAccountStats = summarizeRoleAccountStatus(providerUsers);
+
+    const newFarmersInRange = farmerUsers.filter((u) => isInRange(u.createdAt)).length;
+    const newAgentsInRange = agentUsers.filter((u) => isInRange(u.createdAt)).length;
+    const newProvidersInRange = providerUsers.filter((u) => isInRange(u.createdAt)).length;
+
+    const completedRangedBookings = rangedBookings.filter((b) => b.status === 'completed');
+    const totalGmvInRange = completedRangedBookings.reduce((sum, b) => sum + (b.pricing?.totalAmount || 0), 0);
+    const platformFeeInRange = completedRangedBookings.reduce((sum, b) => sum + (b.pricing?.platformFee || 0), 0);
+    const providerPayoutsGenerated = completedRangedBookings.reduce(
+      (sum, b) => sum + (b.pricing?.providerPayoutAmount || 0),
+      0
+    );
+    const agentCommissionsGenerated = rangedCommissions.reduce((sum, c) => sum + (c.commissionAmount || 0), 0);
+
+    const monthlySeries = buildMonthlyRoleSeries(farmerUsers, agentUsers, providerUsers, allBookings);
+
+    // --- 2. Farmer Role Analytics ---
+    let totalLandAcres = 0;
+    let referredFarmersCount = 0;
+    let directFarmersCount = 0;
+    const districtCounter = new Map();
+
+    farmerUsers.forEach((u) => {
+      const p = farmerProfileMap.get(u._id.toString());
+      if (!p) return;
+      const land = Number(p.totalLandSize) || 0;
+      totalLandAcres += land;
+      if (p.referredByAgentId) referredFarmersCount += 1;
+      else directFarmersCount += 1;
+
+      const dist = (p.district || '').trim() || 'Unspecified';
+      const prev = districtCounter.get(dist) || { district: dist, farmers: 0, acres: 0, bookings: 0 };
+      prev.farmers += 1;
+      prev.acres += land;
+      districtCounter.set(dist, prev);
+    });
+
+    const farmerBookingAgg = new Map();
+    const paymentMethodMap = new Map();
+
+    rangedBookings.forEach((b) => {
+      const fId = b.farmerId?.toString();
+      if (fId) {
+        const cur = farmerBookingAgg.get(fId) || { total: 0, completed: 0, spent: 0 };
+        cur.total += 1;
+        if (b.status === 'completed') {
+          cur.completed += 1;
+          cur.spent += b.pricing?.totalAmount || 0;
+        }
+        farmerBookingAgg.set(fId, cur);
+
+        const fp = farmerProfileMap.get(fId);
+        const dist = (fp?.district || b.parcelDetails?.district || '').trim() || 'Unspecified';
+        if (districtCounter.has(dist)) {
+          districtCounter.get(dist).bookings += 1;
+        }
+      }
+
+      const method = b.payment?.method || 'upi';
+      const pm = paymentMethodMap.get(method) || { method, count: 0, amount: 0 };
+      pm.count += 1;
+      pm.amount += b.pricing?.totalAmount || 0;
+      paymentMethodMap.set(method, pm);
+    });
+
+    let farmersWithBookings = 0;
+    let repeatFarmersCount = 0;
+    farmerBookingAgg.forEach((stat) => {
+      if (stat.total >= 1) farmersWithBookings += 1;
+      if (stat.total >= 2) repeatFarmersCount += 1;
+    });
+
+    const totalFarmerWalletBalance = farmerUsers.reduce(
+      (sum, u) => sum + (walletMap.get(u._id.toString())?.balance || 0),
+      0
+    );
+
+    const farmerLeaderboard = farmerUsers
+      .map((u) => {
+        const p = farmerProfileMap.get(u._id.toString());
+        const w = walletMap.get(u._id.toString());
+        const stats = farmerBookingAgg.get(u._id.toString()) || { total: 0, completed: 0, spent: 0 };
+        return {
+          _id: u._id,
+          name: u.name,
+          phone: u.phone,
+          status: u.status,
+          kycStatus: p?.kycStatus || 'pending',
+          district: p?.district || 'N/A',
+          village: p?.village || 'N/A',
+          totalLandSize: p?.totalLandSize || 0,
+          landUnit: p?.landUnit || 'acres',
+          isReferred: Boolean(p?.referredByAgentId),
+          bookingsCount: stats.total,
+          completedBookings: stats.completed,
+          totalSpent: stats.spent,
+          walletBalance: w?.balance || 0,
+        };
+      })
+      .sort((a, b) => b.totalSpent - a.totalSpent || b.bookingsCount - a.bookingsCount)
+      .slice(0, 10);
+
+    // --- 3. Field Agent Role Analytics ---
+    let totalClusters = 0;
+    let visitedClusters = 0;
+    agentProfiles.forEach((ap) => {
+      const clusters = Array.isArray(ap.coverageClusters) ? ap.coverageClusters : [];
+      totalClusters += clusters.length;
+      visitedClusters += clusters.filter((c) => c.isVisited).length;
+    });
+
+    const referredProfilesAll = farmerProfiles.filter((p) => p.referredByAgentId);
+    const referredApprovedCount = referredProfilesAll.filter((p) => p.kycStatus === 'approved').length;
+
+    const farmersWhoBookedSet = new Set(allBookings.map((b) => b.farmerId?.toString()).filter(Boolean));
+    const referredAndBookedCount = referredProfilesAll.filter((p) =>
+      farmersWhoBookedSet.has(p.userId?.toString())
+    ).length;
+
+    const pendingCommissionsTotal = rangedCommissions
+      .filter((c) => c.status === 'pending')
+      .reduce((sum, c) => sum + (c.commissionAmount || 0), 0);
+    const vestedCommissionsTotal = rangedCommissions
+      .filter((c) => c.status === 'vested')
+      .reduce((sum, c) => sum + (c.commissionAmount || 0), 0);
+
+    const agentPayoutStats = rangedPayouts.filter((p) => p.userRole === 'agent');
+    const agentPayoutsProcessed = agentPayoutStats
+      .filter((p) => p.status === 'processed' || p.status === 'approved')
+      .reduce((sum, p) => sum + (p.amount || 0), 0);
+    const agentPayoutsPending = agentPayoutStats
+      .filter((p) => p.status === 'pending')
+      .reduce((sum, p) => sum + (p.amount || 0), 0);
+
+    const agentLeaderboard = agentUsers
+      .map((u) => {
+        const p = agentProfileMap.get(u._id.toString());
+        const w = walletMap.get(u._id.toString());
+        const uId = u._id.toString();
+
+        const agentFarmers = farmerProfiles.filter(
+          (fp) => fp.referredByAgentId && fp.referredByAgentId.toString() === uId
+        );
+        const approvedReferrals = agentFarmers.filter((fp) => fp.kycStatus === 'approved').length;
+        const farmerIdSet = new Set(agentFarmers.map((fp) => fp.userId.toString()));
+
+        const agentBookings = rangedBookings.filter(
+          (b) => farmerIdSet.has(b.farmerId?.toString()) || b.agentId?.toString() === uId
+        );
+        const generatedGmv = agentBookings
+          .filter((b) => b.status === 'completed')
+          .reduce((sum, b) => sum + (b.pricing?.totalAmount || 0), 0);
+
+        const agentComms = rangedCommissions.filter((c) => c.agentId?.toString() === uId);
+        const commissionEarned = agentComms.reduce((sum, c) => sum + (c.commissionAmount || 0), 0);
+
+        return {
+          _id: u._id,
+          name: u.name,
+          phone: u.phone,
+          status: u.status,
+          agentCode: p?.agentCode || 'N/A',
+          kycStatus: p?.kycStatus || 'pending',
+          clustersCount: Array.isArray(p?.coverageClusters) ? p.coverageClusters.length : 0,
+          totalReferrals: Math.max(p?.totalReferredFarmers || 0, agentFarmers.length),
+          approvedReferrals,
+          generatedBookings: agentBookings.length,
+          generatedGmv,
+          commissionEarned,
+          availableBalance: w?.balance || 0,
+        };
+      })
+      .sort((a, b) => b.totalReferrals - a.totalReferrals || b.commissionEarned - a.commissionEarned)
+      .slice(0, 10);
+
+    // --- 4. Service Provider Role Analytics ---
+    const onlineProvidersCount = providerProfiles.filter((p) => p.isOnline).length;
+    let totalMachines = 0;
+    let availableMachines = 0;
+    const categoryStatsMap = new Map();
+
+    providerUsers.forEach((u) => {
+      const p = providerProfileMap.get(u._id.toString());
+      if (!p) return;
+      const fleet = Array.isArray(p.machineryFleet) ? p.machineryFleet : [];
+      totalMachines += fleet.length;
+      availableMachines += fleet.filter((m) => m.isAvailable !== false).length;
+
+      const cat = (p.primaryCategory || '').trim() || 'General Mechanization';
+      const cEntry = categoryStatsMap.get(cat) || { category: cat, providers: 0, machines: 0, completedJobs: 0, gmv: 0 };
+      cEntry.providers += 1;
+      cEntry.machines += fleet.length;
+      categoryStatsMap.set(cat, cEntry);
+    });
+
+    const jobOutcomeCounts = {
+      completed: 0,
+      active: 0,
+      pending: 0,
+      cancelledOrRejected: 0,
+    };
+    const ratingDistribution = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+    let globalRatingSum = 0;
+    let globalRatedCount = 0;
+
+    const providerJobAgg = new Map();
+    const providerRejectionsAgg = new Map();
+
+    rangedBookings.forEach((b) => {
+      if (b.status === 'completed') jobOutcomeCounts.completed += 1;
+      else if (['assigned', 'in_progress', 'completion_pending'].includes(b.status)) jobOutcomeCounts.active += 1;
+      else if (b.status === 'pending_broadcast') jobOutcomeCounts.pending += 1;
+      else jobOutcomeCounts.cancelledOrRejected += 1;
+
+      (b.rejections || []).forEach((r) => {
+        const rProvId = r.providerId?.toString();
+        if (rProvId) {
+          providerRejectionsAgg.set(rProvId, (providerRejectionsAgg.get(rProvId) || 0) + 1);
+        }
+      });
+
+      const pId = b.providerId?.toString();
+      if (!pId) return;
+
+      const agg = providerJobAgg.get(pId) || {
+        total: 0,
+        completed: 0,
+        active: 0,
+        cancelled: 0,
+        earnings: 0,
+        gmv: 0,
+        ratingSum: 0,
+        ratedCount: 0,
+      };
+      agg.total += 1;
+      if (b.status === 'completed') {
+        agg.completed += 1;
+        agg.earnings += b.pricing?.providerPayoutAmount || b.pricing?.totalAmount || 0;
+        agg.gmv += b.pricing?.totalAmount || 0;
+
+        const pp = providerProfileMap.get(pId);
+        const cat = (pp?.primaryCategory || '').trim() || 'General Mechanization';
+        if (categoryStatsMap.has(cat)) {
+          categoryStatsMap.get(cat).completedJobs += 1;
+          categoryStatsMap.get(cat).gmv += b.pricing?.totalAmount || 0;
+        }
+      } else if (['assigned', 'in_progress', 'completion_pending'].includes(b.status)) {
+        agg.active += 1;
+      } else if (b.status === 'cancelled' || b.status === 'rejected') {
+        agg.cancelled += 1;
+      }
+
+      const rating = b.completionSignoff?.farmerRating;
+      if (typeof rating === 'number' && rating >= 1 && rating <= 5) {
+        agg.ratingSum += rating;
+        agg.ratedCount += 1;
+        globalRatingSum += rating;
+        globalRatedCount += 1;
+        const rounded = Math.min(5, Math.max(1, Math.round(rating)));
+        ratingDistribution[rounded] += 1;
+      }
+
+      providerJobAgg.set(pId, agg);
+    });
+
+    const providerPayoutStats = rangedPayouts.filter((p) => p.userRole === 'provider');
+    const providerPayoutsProcessed = providerPayoutStats
+      .filter((p) => p.status === 'processed' || p.status === 'approved')
+      .reduce((sum, p) => sum + (p.amount || 0), 0);
+    const providerPayoutsPending = providerPayoutStats
+      .filter((p) => p.status === 'pending')
+      .reduce((sum, p) => sum + (p.amount || 0), 0);
+
+    const providerLeaderboard = providerUsers
+      .map((u) => {
+        const uId = u._id.toString();
+        const p = providerProfileMap.get(uId);
+        const w = walletMap.get(uId);
+        const agg = providerJobAgg.get(uId) || {
+          total: 0,
+          completed: 0,
+          active: 0,
+          cancelled: 0,
+          earnings: 0,
+          gmv: 0,
+          ratingSum: 0,
+          ratedCount: 0,
+        };
+        const rejectedCount = providerRejectionsAgg.get(uId) || 0;
+        const attempts = agg.total + rejectedCount;
+        const acceptanceRate = attempts > 0 ? Math.round(((agg.total) / attempts) * 100) : null;
+        const completionRate = agg.total > 0 ? Math.round((agg.completed / agg.total) * 100) : null;
+        const avgRating = agg.ratedCount > 0 ? Number((agg.ratingSum / agg.ratedCount).toFixed(2)) : null;
+
+        return {
+          _id: u._id,
+          name: u.name,
+          enterpriseName: p?.enterpriseName || u.name,
+          contractorId: p?.contractorId || 'N/A',
+          primaryCategory: p?.primaryCategory || 'General',
+          isOnline: Boolean(p?.isOnline),
+          status: u.status,
+          kycStatus: p?.kycStatus || 'pending',
+          fleetSize: Array.isArray(p?.machineryFleet) ? p.machineryFleet.length : 0,
+          totalJobs: agg.total,
+          completedJobs: agg.completed,
+          activeJobs: agg.active,
+          acceptanceRate,
+          completionRate,
+          avgRating,
+          totalReviews: agg.ratedCount,
+          earnings: agg.earnings,
+          availableBalance: w?.balance || 0,
+        };
+      })
+      .sort((a, b) => b.completedJobs - a.completedJobs || b.earnings - a.earnings)
+      .slice(0, 10);
+
+    res.status(200).json({
+      success: true,
+      range: rangeKey,
+      overview: {
+        users: {
+          totalAllRoles: allUsers.length,
+          newInRange: newFarmersInRange + newAgentsInRange + newProvidersInRange,
+          farmers: { ...farmerAccountStats, newInRange: newFarmersInRange },
+          agents: { ...agentAccountStats, newInRange: newAgentsInRange },
+          providers: {
+            ...providerAccountStats,
+            newInRange: newProvidersInRange,
+            onlineNow: onlineProvidersCount,
+          },
+        },
+        operations: {
+          totalBookingsInRange: rangedBookings.length,
+          completedBookingsInRange: completedRangedBookings.length,
+          totalGmvInRange,
+          platformFeeInRange,
+          providerPayoutsGenerated,
+          agentCommissionsGenerated,
+          completionRate:
+            rangedBookings.length > 0
+              ? Math.round((completedRangedBookings.length / rangedBookings.length) * 100)
+              : 0,
+        },
+        monthlySeries,
+      },
+      farmers: {
+        summary: {
+          ...farmerAccountStats,
+          newInRange: newFarmersInRange,
+          totalLandAcres: Number(totalLandAcres.toFixed(1)),
+          avgLandAcres: farmerUsers.length > 0 ? Number((totalLandAcres / farmerUsers.length).toFixed(1)) : 0,
+          referredCount: referredFarmersCount,
+          directCount: directFarmersCount,
+          referredSharePct:
+            farmerUsers.length > 0 ? Math.round((referredFarmersCount / farmerUsers.length) * 100) : 0,
+          totalBookings: rangedBookings.length,
+          completedBookings: completedRangedBookings.length,
+          farmersWithBookings,
+          repeatFarmersCount,
+          repeatRatePct:
+            farmersWithBookings > 0 ? Math.round((repeatFarmersCount / farmersWithBookings) * 100) : 0,
+          totalSpend: totalGmvInRange,
+          avgSpendPerActiveFarmer:
+            farmersWithBookings > 0 ? Math.round(totalGmvInRange / farmersWithBookings) : 0,
+          totalWalletBalance: totalFarmerWalletBalance,
+          soilReportsInRange: rangedSoilReports.length,
+        },
+        byDistrict: Array.from(districtCounter.values())
+          .sort((a, b) => b.farmers - a.farmers || b.acres - a.acres)
+          .slice(0, 8),
+        paymentMethods: Array.from(paymentMethodMap.values()).sort((a, b) => b.count - a.count),
+        leaderboard: farmerLeaderboard,
+      },
+      agents: {
+        summary: {
+          ...agentAccountStats,
+          newInRange: newAgentsInRange,
+          totalReferredFarmers: referredProfilesAll.length,
+          approvedReferredFarmers: referredApprovedCount,
+          bookedReferredFarmers: referredAndBookedCount,
+          approvalConversionPct:
+            referredProfilesAll.length > 0
+              ? Math.round((referredApprovedCount / referredProfilesAll.length) * 100)
+              : 0,
+          bookingConversionPct:
+            referredProfilesAll.length > 0
+              ? Math.round((referredAndBookedCount / referredProfilesAll.length) * 100)
+              : 0,
+          totalClusters,
+          visitedClusters,
+          clusterVisitPct: totalClusters > 0 ? Math.round((visitedClusters / totalClusters) * 100) : 0,
+          commissionsTotal: agentCommissionsGenerated,
+          commissionsPending: pendingCommissionsTotal,
+          commissionsVested: vestedCommissionsTotal,
+          payoutsProcessed: agentPayoutsProcessed,
+          payoutsPending: agentPayoutsPending,
+        },
+        funnel: [
+          { stage: 'Farmers Referred', count: referredProfilesAll.length },
+          { stage: 'KYC Approved', count: referredApprovedCount },
+          { stage: 'Placed ≥1 Booking', count: referredAndBookedCount },
+        ],
+        leaderboard: agentLeaderboard,
+      },
+      providers: {
+        summary: {
+          ...providerAccountStats,
+          newInRange: newProvidersInRange,
+          onlineNow: onlineProvidersCount,
+          onlineRatePct:
+            providerAccountStats.active > 0
+              ? Math.round((onlineProvidersCount / providerAccountStats.active) * 100)
+              : 0,
+          totalMachines,
+          availableMachines,
+          totalJobs: rangedBookings.filter((b) => b.providerId).length,
+          completedJobs: jobOutcomeCounts.completed,
+          activeJobs: jobOutcomeCounts.active,
+          cancelledOrRejected: jobOutcomeCounts.cancelledOrRejected,
+          avgRating: globalRatedCount > 0 ? Number((globalRatingSum / globalRatedCount).toFixed(2)) : null,
+          totalReviews: globalRatedCount,
+          totalProviderEarnings: providerPayoutsGenerated,
+          payoutsProcessed: providerPayoutsProcessed,
+          payoutsPending: providerPayoutsPending,
+        },
+        jobOutcomes: jobOutcomeCounts,
+        ratingDistribution,
+        byCategory: Array.from(categoryStatsMap.values()).sort(
+          (a, b) => b.providers - a.providers || b.completedJobs - a.completedJobs
+        ),
+        leaderboard: providerLeaderboard,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
+  getRoleAnalytics,
   getReferralAnalytics,
   getRazorpaySettings,
   updateRazorpaySettings,
