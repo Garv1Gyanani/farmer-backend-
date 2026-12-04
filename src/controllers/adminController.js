@@ -2618,7 +2618,8 @@ const getReferralAnalytics = async (req, res, next) => {
     ).length;
 
     // Total commissions & bookings
-    const commissionRecords = await CommissionRecord.find();
+    const commissionQuery = agentId && agentId !== 'all' ? { agentId } : {};
+    const commissionRecords = await CommissionRecord.find(commissionQuery);
     const totalCommissionsEarned = commissionRecords.reduce((acc, c) => acc + (c.commissionAmount || 0), 0);
     const totalCommissionsVested = commissionRecords
       .filter((c) => c.status === 'vested')
@@ -2632,6 +2633,9 @@ const getReferralAnalytics = async (req, res, next) => {
     // 4. Compute Agent Performance Leaderboard
     const agentStats = [];
     agentMap.forEach((agent) => {
+      if (agentId && agentId !== 'all' && agent._id.toString() !== agentId.toString()) {
+        return;
+      }
       const agentFarmers = allReferred.filter(
         (p) => p.referredByAgentId?._id?.toString() === agent._id.toString()
       );

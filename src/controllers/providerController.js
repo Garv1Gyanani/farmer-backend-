@@ -55,10 +55,48 @@ const getProviderDashboard = async (req, res, next) => {
     }
 
     // Active ongoing jobs (assigned, in_progress, completion_pending)
-    const activeJobs = await Booking.find({
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+
+    const [activeJobs, completedMonthBookings, reviews] = await Promise.all([
+      Booking.find({
+        providerId: req.user._id,
+        status: { $in: [STATUS.ACCEPTED, STATUS.IN_PROGRESS, STATUS.COMPLETION_PENDING] },
+      }).populate('serviceId'),
+      Booking.find({
+        providerId: req.user._id,
+        status: STATUS.COMPLETED,
+        updatedAt: { $gte: startOfMonth },
+      }).select('pricing completionSignoff updatedAt'),
+      Review.find({ providerId: req.user._id }).select('rating'),
+    ]);
+
+    const todayCompleted = completedMonthBookings.filter((b) => {
+      const doneAt = b.completionSignoff?.completedAt || b.updatedAt;
+      return doneAt && new Date(doneAt) >= startOfToday;
+    });
+
+    const liveTodayEarnings = todayCompleted.reduce(
+      (sum, b) => sum + (Number(b.pricing?.providerPayoutAmount || b.pricing?.totalAmount) || 0),
+      0
+    );
+
+    const totalReviews = reviews.length;
+    const liveRating =
+      totalReviews > 0
+        ? Number((reviews.reduce((sum, r) => sum + (Number(r.rating) || 0), 0) / totalReviews).toFixed(1))
+        : 0;
+
+    const totalCompletedAllTime = await Booking.countDocuments({
       providerId: req.user._id,
-      status: { $in: [STATUS.ACCEPTED, STATUS.IN_PROGRESS, STATUS.COMPLETION_PENDING] },
-    }).populate('serviceId');
+      status: STATUS.COMPLETED,
+    });
+
+    const baseMetrics =
+      profile.metrics && typeof profile.metrics.toObject === 'function'
+        ? profile.metrics.toObject()
+        : { ...(profile.metrics || {}) };
 
     res.status(200).json({
       success: true,
@@ -66,8 +104,15 @@ const getProviderDashboard = async (req, res, next) => {
         isOnline: profile.isOnline,
         contractorId: profile.contractorId,
         enterpriseName: profile.enterpriseName,
-        metrics: profile.metrics,
-        todayEarnings: profile.earnings.today,
+        metrics: {
+          ...baseMetrics,
+          monthlyJobsDone: completedMonthBookings.length,
+          totalJobsCompleted: totalCompletedAllTime,
+          jobsCompletedToday: todayCompleted.length,
+          rating: liveRating,
+          totalReviews,
+        },
+        todayEarnings: liveTodayEarnings || profile.earnings?.today || 0,
         availableBalance: wallet ? wallet.balance : 0,
         activeJobsCount: activeJobs.length,
         urgentRequests,

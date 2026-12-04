@@ -229,19 +229,50 @@ const registerFarmerByAgent = async (req, res, next) => {
 // Get commission history and ledger
 const getCommissionLedger = async (req, res, next) => {
   try {
-    const records = await CommissionRecord.find({ agentId: req.user._id })
-      .populate('farmerId', 'name phone')
-      .populate('bookingId', 'bookingNumber scheduledDate status')
-      .sort({ createdAt: -1 });
+    const [records, wallet, transactions, farmerProfiles, agentProfile] = await Promise.all([
+      CommissionRecord.find({ agentId: req.user._id })
+        .populate('farmerId', 'name phone')
+        .populate('bookingId', 'bookingNumber scheduledDate status')
+        .sort({ createdAt: -1 }),
+      Wallet.findOne({ userId: req.user._id }),
+      Transaction.find({ userId: req.user._id }).sort({ createdAt: -1 }),
+      FarmerProfile.find({ referredByAgentId: req.user._id })
+        .populate('userId', 'status createdAt')
+        .select('userId createdAt'),
+      AgentProfile.findOne({ userId: req.user._id }).select('coverageClusters'),
+    ]);
 
-    const wallet = await Wallet.findOne({ userId: req.user._id });
-    const transactions = await Transaction.find({ userId: req.user._id }).sort({ createdAt: -1 });
+    const farmers = farmerProfiles
+      .filter((fp) => fp.userId)
+      .map((fp) => ({
+        _id: fp.userId._id,
+        status: fp.userId.status || 'pending_verification',
+        createdAt: fp.userId.createdAt || fp.createdAt,
+      }));
+
+    const activeFarmers = farmers.filter((f) => f.status === 'active').length;
+    const clusters = agentProfile?.coverageClusters || [];
 
     res.status(200).json({
       success: true,
-      wallet,
+      wallet: wallet || {
+        balance: 0,
+        pendingBalance: 0,
+        vestedBalance: 0,
+        totalEarned: 0,
+      },
       records,
       transactions,
+      farmers,
+      stats: {
+        totalFarmers: farmers.length,
+        activeFarmers,
+        inactiveFarmers: Math.max(0, farmers.length - activeFarmers),
+        totalCommissionsCount: records.length,
+        totalWithdrawalsCount: transactions.filter((t) => t.type === 'payout_withdrawal').length,
+        areasAssigned: clusters.length,
+        areasVisited: clusters.filter((c) => c.isVisited).length,
+      },
     });
   } catch (error) {
     next(error);

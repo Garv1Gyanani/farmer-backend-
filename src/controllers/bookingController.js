@@ -748,11 +748,30 @@ const confirmCompletion = async (req, res, next) => {
 const rateBooking = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { rating, comment, complimentTags } = req.body;
+    const { rating, comment = '', complimentTags } = req.body;
+
+    const numericRating = Math.min(5, Math.max(1, Math.round(Number(rating) || 0)));
+    if (!numericRating) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a star rating between 1 and 5.',
+      });
+    }
 
     const booking = await Booking.findById(id);
     if (!booking) {
       return res.status(404).json({ success: false, message: 'Booking not found.' });
+    }
+
+    if (
+      req.user.role !== 'admin' &&
+      booking.farmerId &&
+      booking.farmerId.toString() !== req.user._id.toString()
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'You are not authorized to rate this booking.',
+      });
     }
 
     if (booking.status !== 'completed') {
@@ -762,32 +781,65 @@ const rateBooking = async (req, res, next) => {
       });
     }
 
-    const review = await Review.create({
-      bookingId: booking._id,
-      farmerId: req.user._id,
-      providerId: booking.providerId,
-      rating: Number(rating) || 5,
-      comment: comment || '',
-      complimentTags: complimentTags || ['Punctual', 'Quality Furrows'],
-      acreage: booking.parcelDetails.acreage,
-    });
+    if (!booking.providerId) {
+      return res.status(400).json({
+        success: false,
+        message: 'No service provider is assigned to this booking.',
+      });
+    }
 
-    booking.completionSignoff.farmerRating = Number(rating);
-    booking.completionSignoff.farmerReview = comment;
+    const cleanComment = String(comment || '').trim();
+    const cleanTags = Array.isArray(complimentTags)
+      ? complimentTags.map((t) => String(t).trim()).filter(Boolean)
+      : [];
+
+    const review = await Review.findOneAndUpdate(
+      { bookingId: booking._id },
+      {
+        $set: {
+          farmerId: req.user._id,
+          providerId: booking.providerId,
+          rating: numericRating,
+          comment: cleanComment,
+          complimentTags: cleanTags,
+          acreage: booking.parcelDetails?.acreage || 0,
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    if (!booking.completionSignoff) booking.completionSignoff = {};
+    booking.completionSignoff.farmerRating = numericRating;
+    booking.completionSignoff.farmerReview = cleanComment;
     await booking.save();
 
     // Recalculate Provider average rating
-    if (booking.providerId) {
-      const allReviews = await Review.find({ providerId: booking.providerId });
-      const avg = allReviews.reduce((sum, r) => sum + r.rating, 0) / allReviews.length;
+    const allReviews = await Review.find({ providerId: booking.providerId });
+    const avg =
+      allReviews.length > 0
+        ? allReviews.reduce((sum, r) => sum + r.rating, 0) / allReviews.length
+        : 0;
 
-      const providerProfile = await ProviderProfile.findOne({ userId: booking.providerId });
-      if (providerProfile) {
-        providerProfile.metrics.rating = Number(avg.toFixed(2));
-        providerProfile.metrics.totalReviews = allReviews.length;
-        await providerProfile.save();
-      }
+    const providerProfile = await ProviderProfile.findOne({ userId: booking.providerId });
+    if (providerProfile) {
+      providerProfile.metrics.rating = Number(avg.toFixed(2));
+      providerProfile.metrics.totalReviews = allReviews.length;
+      await providerProfile.save();
     }
+
+    try {
+      await notifyUser({
+        userId: booking.providerId,
+        bookingId: booking._id,
+        eventType: 'booking_rated',
+        title: `⭐ New ${numericRating}-Star Review (#${booking.bookingNumber})`,
+        message: cleanComment
+          ? `Farmer rated ${numericRating}/5: "${cleanComment}"`
+          : `Farmer rated your work ${numericRating}/5 stars!`,
+        data: { bookingId: String(booking._id), rating: String(numericRating) },
+        dedupeSuffix: `r${numericRating}`,
+      });
+    } catch (_) {}
 
     res.status(201).json({
       success: true,
