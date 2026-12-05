@@ -19,11 +19,12 @@ const {
   getWebhookSecret,
   setDynamicConfig,
 } = require('../services/razorpayService');
-const { emitToUser, broadcastEvent } = require('../socket/socketHandler');
+const { emitToUser, emitToRole, broadcastEvent } = require('../socket/socketHandler');
 const { normalizePhone, getPhoneVariants } = require('../utils/phoneHelper');
 const { sendNotificationToUser } = require('../services/fcmService');
 const { STATUS, transitionBooking } = require('../services/bookingStateMachine');
 const { EVENTS, notifyUser, broadcastBookingUpdate } = require('../services/notificationService');
+const { refundBooking } = require('../services/bookingSettlement');
 
 // 1. Dashboard KPI Overview
 const getDashboardKpis = async (req, res, next) => {
@@ -108,6 +109,18 @@ const getDashboardKpis = async (req, res, next) => {
     // Monthly charts data - strictly real data
     const monthlyCharts = [];
 
+    const bookingCfgDoc = await SystemSetting.findOne({ key: 'booking_config' }).lean();
+    const activeProvCommPct = Number.isFinite(Number(bookingCfgDoc?.value?.providerCommissionPercent))
+      ? Math.min(100, Math.max(0, Number(bookingCfgDoc.value.providerCommissionPercent)))
+      : 15;
+    const activeAgentCommPct = Number.isFinite(Number(bookingCfgDoc?.value?.agentCommissionPercent))
+      ? Math.min(activeProvCommPct, Math.max(0, Number(bookingCfgDoc.value.agentCommissionPercent)))
+      : Math.min(activeProvCommPct, 10);
+    const derivedPlatformMargin = Math.max(
+      0,
+      (financials.totalGmv || 0) - (financials.totalProviderPayouts || 0) - (financials.totalAgentCommissions || 0)
+    );
+
     res.status(200).json({
       success: true,
       kpis: {
@@ -128,9 +141,12 @@ const getDashboardKpis = async (req, res, next) => {
         },
         financials: {
           grossMerchandiseValue: financials.totalGmv,
-          platformRevenue: financials.totalPlatformRevenue,
+          platformRevenue: Math.max(financials.totalPlatformRevenue || 0, derivedPlatformMargin),
           agentCommissions: financials.totalAgentCommissions,
           providerPayouts: financials.totalProviderPayouts,
+          providerCommissionPercent: activeProvCommPct,
+          providerPayoutPercent: Math.max(0, 100 - activeProvCommPct),
+          agentCommissionPercent: activeAgentCommPct,
         },
         transactions: {
           totalCount: totalTransactions,
@@ -612,6 +628,8 @@ const getAllBookings = async (req, res, next) => {
       .populate('providerId', 'name phone email role businessName')
       .populate('agentId', 'name phone email role')
       .populate('serviceId', 'title machineryType description pricingModel category')
+      .populate('dispute.previousProviderId', 'name phone')
+      .populate('dispute.replacementProviderId', 'name phone')
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(Number(limit));
@@ -647,7 +665,8 @@ const assignBookingProvider = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Booking not found.' });
     }
 
-    if (![STATUS.PENDING, STATUS.ACCEPTED].includes(existing.status)) {
+    const hasOpenDispute = existing.dispute?.status === 'open';
+    if (![STATUS.PENDING, STATUS.ACCEPTED].includes(existing.status) && !hasOpenDispute) {
       return res.status(400).json({
         success: false,
         message: `Cannot assign provider when booking status is "${existing.status}".`,
@@ -687,11 +706,11 @@ const assignBookingProvider = async (req, res, next) => {
     await updatedBooking.populate('serviceId', 'title machineryType description pricingModel category');
 
     await AuditLog.create({
-      actorId: req.user._id,
-      actorRole: 'admin',
+      adminId: req.user._id,
+      adminEmail: req.user.email || '',
       action: 'ASSIGN_BOOKING_PROVIDER',
       targetId: updatedBooking._id,
-      targetModel: 'Booking',
+      targetType: 'booking',
       details: {
         bookingNumber: updatedBooking.bookingNumber,
         providerId: providerUser._id,
@@ -738,6 +757,257 @@ const assignBookingProvider = async (req, res, next) => {
       success: true,
       message: `Booking assigned to ${providerUser.name} and notifications sent.`,
       booking: updatedBooking,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// 8c. Review & Resolve Machinery Breakdown Dispute / Assign Alternative Provider
+const resolveBookingDispute = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { action = 'reassign', providerId, alternativeServiceCharge, adminNotes = '' } = req.body;
+
+    const booking = await Booking.findById(id)
+      .select('+startOtp +completionOtp')
+      .populate('serviceId', 'title machineryType description pricingModel category');
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'Booking not found.' });
+    }
+
+    if (!booking.dispute || booking.dispute.status === 'none') {
+      return res.status(400).json({ success: false, message: 'No dispute exists on this booking.' });
+    }
+
+    const serviceTitle = booking.serviceId?.title || 'Agri Service';
+    const village = booking.parcelDetails?.village || 'farm location';
+
+    if (action === 'reassign') {
+      if (!providerId) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please select an alternative service provider to assign.',
+        });
+      }
+
+      const replacementUser = await User.findOne({ _id: providerId, role: 'provider' });
+      if (!replacementUser) {
+        return res.status(404).json({ success: false, message: 'Selected replacement provider not found.' });
+      }
+
+      const oldProviderId = booking.providerId ? String(booking.providerId) : null;
+      if (oldProviderId && oldProviderId === String(replacementUser._id)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please choose a different service provider than the broken-down provider.',
+        });
+      }
+
+      const setting = await SystemSetting.findOne({ key: 'booking_config' }).lean();
+      const defaultAltCharge = Math.max(0, Number(setting?.value?.alternativeServiceCharge ?? 0) || 0);
+      const appliedCharge =
+        alternativeServiceCharge !== undefined && alternativeServiceCharge !== null && alternativeServiceCharge !== ''
+          ? Math.max(0, Number(alternativeServiceCharge) || 0)
+          : defaultAltCharge;
+
+      const prevAltCharge = Number(booking.pricing?.alternativeServiceCharge || 0);
+      const chargeDelta = appliedCharge - prevAltCharge;
+
+      const freshStartOtp = String(Math.floor(1000 + Math.random() * 9000));
+
+      if (oldProviderId) {
+        booking.rejections = booking.rejections || [];
+        booking.rejections.push({
+          providerId: booking.providerId,
+          reason: 'Machinery breakdown during service — reassigned by Admin',
+          rejectedAt: new Date(),
+        });
+      }
+
+      booking.pricing.alternativeServiceCharge = appliedCharge;
+      booking.pricing.totalAmount = Math.max(0, (booking.pricing?.totalAmount || 0) + chargeDelta);
+
+      booking.providerId = replacementUser._id;
+      booking.acceptedBy = replacementUser._id;
+      booking.acceptedAt = new Date();
+      booking.status = STATUS.ACCEPTED;
+      booking.startOtp = freshStartOtp;
+      booking.completionOtp = null;
+      booking.completionOtpAttempts = 0;
+      booking.startedAt = null;
+      booking.completionRequestedAt = null;
+
+      booking.dispute.status = 'reassigned';
+      booking.dispute.previousProviderId = oldProviderId || booking.dispute.previousProviderId || null;
+      booking.dispute.replacementProviderId = replacementUser._id;
+      booking.dispute.appliedAlternativeCharge = appliedCharge;
+      booking.dispute.resolvedAt = new Date();
+      booking.dispute.resolvedBy = req.user._id;
+      booking.dispute.adminNotes = String(adminNotes || '').trim();
+
+      const feeText = appliedCharge > 0 ? ` (Alternative dispatch fee: ₹${appliedCharge})` : ' (Free alternative dispatch: ₹0)';
+      booking.timeline.push({
+        status: STATUS.ACCEPTED,
+        note: `Admin reviewed breakdown dispute and assigned replacement provider ${replacementUser.name}.${feeText}`,
+        updatedBy: req.user._id,
+        actorRole: 'admin',
+        timestamp: new Date(),
+      });
+
+      await booking.save();
+
+      await booking.populate('farmerId', 'name phone email role village tehsil district');
+      await booking.populate('providerId', 'name phone email role businessName');
+      await booking.populate('dispute.previousProviderId', 'name phone');
+      await booking.populate('dispute.replacementProviderId', 'name phone');
+
+      await AuditLog.create({
+        adminId: req.user._id,
+        adminEmail: req.user.email || '',
+        action: 'REASSIGN_DISPUTED_BOOKING',
+        targetId: booking._id,
+        targetType: 'booking',
+        details: {
+          bookingNumber: booking.bookingNumber,
+          previousProviderId: oldProviderId,
+          replacementProviderId: replacementUser._id,
+          replacementProviderName: replacementUser.name,
+          appliedAlternativeCharge: appliedCharge,
+          adminNotes: booking.dispute.adminNotes,
+        },
+      });
+
+      if (oldProviderId) {
+        await notifyUser({
+          userId: oldProviderId,
+          bookingId: booking._id,
+          eventType: EVENTS.SYSTEM_ALERT || 'system_alert',
+          title: `🔄 Job Reassigned (#${booking.bookingNumber})`,
+          message: `Following the machinery breakdown dispute on ${serviceTitle}, Admin reassigned this booking to another fleet.`,
+          data: {
+            type: 'booking_reassigned_away',
+            bookingId: String(booking._id),
+            bookingNumber: booking.bookingNumber,
+          },
+        });
+      }
+
+      await notifyUser({
+        userId: replacementUser._id,
+        bookingId: booking._id,
+        eventType: EVENTS.DISPATCH_RECEIVED,
+        title: '🚜 Replacement Service Assigned by Admin!',
+        message: `Booking #${booking.bookingNumber} (${serviceTitle}) in ${village} has been assigned to you as replacement fleet. Open Ongoing Jobs to dispatch.`,
+        data: {
+          type: 'admin_assigned_job',
+          bookingId: String(booking._id),
+          bookingNumber: booking.bookingNumber,
+        },
+      });
+
+      const farmerId = booking.farmerId?._id || booking.farmerId;
+      await notifyUser({
+        userId: farmerId,
+        bookingId: booking._id,
+        eventType: EVENTS.BOOKING_ACCEPTED,
+        title: '🚜 Alternative Service Provider Assigned!',
+        message: `${replacementUser.name} has been assigned to replace the broken-down machine for #${booking.bookingNumber}. New Start OTP: ${freshStartOtp}.${feeText}`,
+        data: {
+          type: 'dispute_reassigned',
+          bookingId: String(booking._id),
+          bookingNumber: booking.bookingNumber,
+          startOtp: freshStartOtp,
+          alternativeServiceCharge: String(appliedCharge),
+        },
+      });
+
+      broadcastBookingUpdate(booking, { disputeStatus: 'reassigned', startOtp: freshStartOtp });
+      emitToRole('admin', 'booking_dispute_updated', {
+        bookingId: String(booking._id),
+        disputeStatus: 'reassigned',
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: `Replacement provider ${replacementUser.name} assigned (Alt charge: ₹${appliedCharge}).`,
+        booking,
+      });
+    }
+
+    if (action === 'cancel_booking') {
+      booking.status = STATUS.CANCELLED;
+      booking.cancellationReason =
+        adminNotes.trim() || 'Cancelled by Admin due to machinery breakdown with no available replacement.';
+      booking.dispute.status = 'resolved';
+      booking.dispute.resolvedAt = new Date();
+      booking.dispute.resolvedBy = req.user._id;
+      booking.dispute.adminNotes = String(adminNotes || '').trim();
+      booking.timeline.push({
+        status: STATUS.CANCELLED,
+        note: `Admin cancelled booking while resolving breakdown dispute: ${booking.cancellationReason}`,
+        updatedBy: req.user._id,
+        actorRole: 'admin',
+        timestamp: new Date(),
+      });
+      await booking.save();
+      const refundResult = await refundBooking(booking._id);
+      if (refundResult?.status) {
+        booking.payment.status = refundResult.status;
+      }
+
+      await booking.populate('farmerId', 'name phone email role village tehsil district');
+      await booking.populate('providerId', 'name phone email role businessName');
+
+      await notifyUser({
+        userId: booking.farmerId?._id || booking.farmerId,
+        bookingId: booking._id,
+        eventType: EVENTS.BOOKING_CANCELLED || 'booking_cancelled',
+        title: `Booking #${booking.bookingNumber} Cancelled & Refunded`,
+        message: booking.cancellationReason,
+        data: { type: 'booking_cancelled', bookingId: String(booking._id) },
+      });
+
+      broadcastBookingUpdate(booking, { disputeStatus: 'resolved' });
+      return res.status(200).json({
+        success: true,
+        message: 'Dispute resolved by cancelling and refunding booking.',
+        booking,
+      });
+    }
+
+    // Default: action === 'resolve' (keep current provider, close dispute)
+    booking.dispute.status = 'resolved';
+    booking.dispute.resolvedAt = new Date();
+    booking.dispute.resolvedBy = req.user._id;
+    booking.dispute.adminNotes = String(adminNotes || '').trim();
+    booking.timeline.push({
+      status: booking.status,
+      note: `Admin marked breakdown dispute resolved${adminNotes ? `: ${adminNotes.trim()}` : '.'}`,
+      updatedBy: req.user._id,
+      actorRole: 'admin',
+      timestamp: new Date(),
+    });
+    await booking.save();
+
+    await booking.populate('farmerId', 'name phone email role village tehsil district');
+    await booking.populate('providerId', 'name phone email role businessName');
+
+    await notifyUser({
+      userId: booking.farmerId?._id || booking.farmerId,
+      bookingId: booking._id,
+      eventType: EVENTS.SYSTEM_ALERT || 'system_alert',
+      title: `✅ Dispute Reviewed (#${booking.bookingNumber})`,
+      message: adminNotes.trim() || 'Admin reviewed your service breakdown dispute and marked it resolved.',
+      data: { type: 'dispute_resolved', bookingId: String(booking._id) },
+    });
+
+    broadcastBookingUpdate(booking, { disputeStatus: 'resolved' });
+    return res.status(200).json({
+      success: true,
+      message: 'Dispute marked as resolved.',
+      booking,
     });
   } catch (error) {
     next(error);
@@ -1193,10 +1463,53 @@ const reviewServiceApproval = async (req, res, next) => {
   }
 };
 
-// 13. Audit Logs
+// 13. Audit Logs (Superadmin & Staff Trail)
 const getAuditLogs = async (req, res, next) => {
   try {
-    const logs = await AuditLog.find().sort({ createdAt: -1 }).limit(50);
+    const { actorRole, targetType, operatorId, search, limit = 200 } = req.query;
+    const query = {};
+
+    if (actorRole && actorRole !== 'all') {
+      query.actorRole = actorRole === 'admin' ? { $in: ['admin', 'superadmin'] } : actorRole;
+    }
+    if (targetType && targetType !== 'all') {
+      query.targetType = targetType;
+    }
+    if (operatorId && operatorId !== 'all') {
+      query.adminId = operatorId;
+    }
+    if (search && search.trim()) {
+      const rx = new RegExp(search.trim(), 'i');
+      query.$or = [
+        { action: rx },
+        { adminName: rx },
+        { adminEmail: rx },
+        { staffRoleTitle: rx },
+      ];
+    }
+
+    const rawLogs = await AuditLog.find(query)
+      .populate('adminId', 'name email phone role staffRoleTitle')
+      .sort({ createdAt: -1 })
+      .limit(Math.min(500, Math.max(20, Number(limit) || 200)))
+      .lean();
+
+    const logs = rawLogs.map((log) => {
+      const pop = log.adminId && typeof log.adminId === 'object' ? log.adminId : null;
+      const isSuperadmin = pop ? pop.role === 'admin' : log.actorRole !== 'staff';
+      return {
+        ...log,
+        operatorId: pop?._id || log.adminId,
+        adminName: log.adminName || pop?.name || (isSuperadmin ? 'Super Administrator' : 'Staff Member'),
+        adminEmail: log.adminEmail || pop?.email || pop?.phone || 'admin@profarmer.com',
+        actorRole: isSuperadmin ? 'superadmin' : 'staff',
+        staffRoleTitle:
+          log.staffRoleTitle ||
+          pop?.staffRoleTitle ||
+          (isSuperadmin ? 'Super Administrator' : 'Staff Operator'),
+      };
+    });
+
     res.status(200).json({
       success: true,
       logs,
@@ -1268,20 +1581,16 @@ const getAdminProfile = async (req, res, next) => {
   try {
     const admin = await User.findById(req.user._id).select('-password');
     const wallet = await Wallet.findOne({ userId: req.user._id });
+    const isSuperadmin = admin.role === 'admin';
     res.status(200).json({
       success: true,
       admin: {
         ...admin.toObject(),
         walletBalance: wallet?.balance || 0,
-        roleTitle: 'Super Administrator',
-        permissions: [
-          'ALL_PERMISSIONS',
-          'USER_VERIFICATION',
-          'FINANCIAL_RECONCILIATION',
-          'DISPATCH_OVERRIDE',
-          'CATALOG_MANAGEMENT',
-          'SYSTEM_AUDIT',
-        ],
+        roleTitle: isSuperadmin
+          ? admin.staffRoleTitle || 'Super Administrator'
+          : admin.staffRoleTitle || 'Staff Operator',
+        permissions: isSuperadmin ? ['ALL_PERMISSIONS'] : admin.accessPermissions || [],
         activeSessions: [
           { device: 'Admin Operations Console', ip: req.ip || '127.0.0.1', lastActive: new Date(), current: true },
         ],
@@ -1298,19 +1607,40 @@ const updateAdminProfile = async (req, res, next) => {
     const { name, email, phone, currentPassword, newPassword } = req.body;
     const admin = await User.findById(req.user._id).select('+password');
 
+    const changedFields = [];
     if (currentPassword && newPassword) {
       const isMatch = await admin.comparePassword(currentPassword);
       if (!isMatch) {
         return res.status(400).json({ success: false, message: 'Current password does not match.' });
       }
       admin.password = newPassword;
+      changedFields.push('password');
     }
 
-    if (name) admin.name = name.trim();
-    if (email) admin.email = email.trim().toLowerCase();
-    if (phone) admin.phone = phone.trim();
+    if (name && name.trim() !== admin.name) {
+      admin.name = name.trim();
+      changedFields.push('name');
+    }
+    if (email && email.trim().toLowerCase() !== admin.email) {
+      admin.email = email.trim().toLowerCase();
+      changedFields.push('email');
+    }
+    if (phone && phone.trim() !== admin.phone) {
+      admin.phone = phone.trim();
+      changedFields.push('phone');
+    }
 
     await admin.save();
+
+    await AuditLog.create({
+      adminId: req.user._id,
+      adminEmail: admin.email,
+      action: 'UPDATE_CONSOLE_PROFILE',
+      targetType: admin.role === 'staff' ? 'staff' : 'system',
+      targetId: admin._id,
+      details: { updatedFields: changedFields, name: admin.name, email: admin.email },
+      ipAddress: req.ip || '',
+    });
 
     res.status(200).json({
       success: true,
@@ -2345,8 +2675,11 @@ const updateProvider = async (req, res, next) => {
 const DEFAULT_BOOKING_CONFIG = {
   bookingHoursOptions: [2, 4, 6, 8],
   extensionHoursOptions: [1, 2, 4],
-  collectPaymentBeforeService: false,
+  collectPaymentBeforeService: true,
   broadcastToAllProviders: false,
+  alternativeServiceCharge: 0,
+  providerCommissionPercent: 15,
+  agentCommissionPercent: 10,
   defaultTimeSlots: [
     '6:00 AM - 8:00 AM',
     '8:00 AM - 10:00 AM',
@@ -2364,6 +2697,7 @@ const getBookingConfig = async (req, res, next) => {
     const config = {
       ...DEFAULT_BOOKING_CONFIG,
       ...(setting?.value || {}),
+      collectPaymentBeforeService: true,
     };
     res.status(200).json({
       success: true,
@@ -2382,11 +2716,45 @@ const updateBookingConfig = async (req, res, next) => {
       extensionHoursOptions,
       collectPaymentBeforeService,
       broadcastToAllProviders,
+      alternativeServiceCharge,
+      providerCommissionPercent,
+      agentCommissionPercent,
       defaultTimeSlots,
     } = req.body;
 
     const existing = await SystemSetting.findOne({ key: 'booking_config' });
     const prev = existing?.value || DEFAULT_BOOKING_CONFIG;
+
+    const resolvedProvComm =
+      providerCommissionPercent !== undefined && Number.isFinite(Number(providerCommissionPercent))
+        ? Number(providerCommissionPercent)
+        : Number(prev.providerCommissionPercent ?? DEFAULT_BOOKING_CONFIG.providerCommissionPercent);
+
+    const resolvedAgentComm =
+      agentCommissionPercent !== undefined && Number.isFinite(Number(agentCommissionPercent))
+        ? Number(agentCommissionPercent)
+        : Number(prev.agentCommissionPercent ?? DEFAULT_BOOKING_CONFIG.agentCommissionPercent);
+
+    if (resolvedProvComm < 0 || resolvedProvComm > 100) {
+      return res.status(400).json({
+        success: false,
+        message: 'Service provider commission percentage must be between 0% and 100%.',
+      });
+    }
+
+    if (resolvedAgentComm < 0 || resolvedAgentComm > 100) {
+      return res.status(400).json({
+        success: false,
+        message: 'Field agent commission percentage must be between 0% and 100%.',
+      });
+    }
+
+    if (resolvedAgentComm > resolvedProvComm) {
+      return res.status(400).json({
+        success: false,
+        message: `Agent referral commission (${resolvedAgentComm}%) cannot exceed Service Provider platform commission (${resolvedProvComm}%), otherwise total payouts exceed 100%.`,
+      });
+    }
 
     const cleanHours = (arr, fallback) => {
       if (!Array.isArray(arr)) return fallback;
@@ -2397,14 +2765,17 @@ const updateBookingConfig = async (req, res, next) => {
     const updatedValue = {
       bookingHoursOptions: cleanHours(bookingHoursOptions, prev.bookingHoursOptions || DEFAULT_BOOKING_CONFIG.bookingHoursOptions),
       extensionHoursOptions: cleanHours(extensionHoursOptions, prev.extensionHoursOptions || DEFAULT_BOOKING_CONFIG.extensionHoursOptions),
-      collectPaymentBeforeService:
-        collectPaymentBeforeService !== undefined
-          ? Boolean(collectPaymentBeforeService)
-          : Boolean(prev.collectPaymentBeforeService),
+      collectPaymentBeforeService: true,
       broadcastToAllProviders:
         broadcastToAllProviders !== undefined
           ? Boolean(broadcastToAllProviders)
           : Boolean(prev.broadcastToAllProviders),
+      alternativeServiceCharge:
+        alternativeServiceCharge !== undefined && Number.isFinite(Number(alternativeServiceCharge))
+          ? Math.max(0, Number(alternativeServiceCharge))
+          : Math.max(0, Number(prev.alternativeServiceCharge ?? DEFAULT_BOOKING_CONFIG.alternativeServiceCharge) || 0),
+      providerCommissionPercent: Number(resolvedProvComm.toFixed(2)),
+      agentCommissionPercent: Number(resolvedAgentComm.toFixed(2)),
       defaultTimeSlots:
         Array.isArray(defaultTimeSlots) && defaultTimeSlots.length > 0
           ? defaultTimeSlots.map((s) => String(s).trim()).filter(Boolean)
@@ -2416,6 +2787,23 @@ const updateBookingConfig = async (req, res, next) => {
       { $set: { value: updatedValue, updatedBy: req.user?._id } },
       { upsert: true, new: true }
     );
+
+    await AuditLog.create({
+      adminId: req.user._id,
+      adminEmail: req.user.email || '',
+      action: 'UPDATE_BOOKING_AND_COMMISSION_SETTINGS',
+      targetType: 'system',
+      targetId: req.user._id,
+      details: {
+        providerCommissionPercent: updatedValue.providerCommissionPercent,
+        agentCommissionPercent: updatedValue.agentCommissionPercent,
+        alternativeServiceCharge: updatedValue.alternativeServiceCharge,
+        broadcastToAllProviders: updatedValue.broadcastToAllProviders,
+        bookingHoursOptions: updatedValue.bookingHoursOptions,
+        extensionHoursOptions: updatedValue.extensionHoursOptions,
+      },
+      ipAddress: req.ip || '',
+    });
 
     res.status(200).json({
       success: true,
@@ -2492,12 +2880,15 @@ const updateRazorpaySettings = async (req, res, next) => {
     await AuditLog.create({
       action: 'UPDATE_RAZORPAY_KEYS',
       adminId: req.user._id,
+      adminEmail: req.user.email || '',
+      targetType: 'system',
+      targetId: req.user._id,
       details: {
         keyId: payload.keyId,
         isLiveMode: payload.isLiveMode,
       },
       ipAddress: req.ip || '',
-    }).catch(() => null);
+    });
 
     res.status(200).json({
       success: true,
@@ -2516,20 +2907,365 @@ const updateRazorpaySettings = async (req, res, next) => {
 /**
  * Send Push Broadcast or Individual Notifications from Admin Console
  */
+const haversineDistanceKm = (lat1, lng1, lat2, lng2) => {
+  if (
+    !Number.isFinite(lat1) ||
+    !Number.isFinite(lng1) ||
+    !Number.isFinite(lat2) ||
+    !Number.isFinite(lng2)
+  ) {
+    return Infinity;
+  }
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+};
+
+const resolveSegmentRecipients = async ({
+  roles = ['farmer', 'provider', 'agent'],
+  district = '',
+  village = '',
+  locationAddress = '',
+  lat = null,
+  lng = null,
+  radiusKm = 25,
+  sector = '',
+  farmerSectorMode = 'all_in_location',
+}) => {
+  const validRoles = (Array.isArray(roles) ? roles : [roles]).filter((r) =>
+    ['farmer', 'provider', 'agent'].includes(r)
+  );
+  const activeRoles = validRoles.length > 0 ? validRoles : ['farmer', 'provider', 'agent'];
+
+  const cleanDistrict = district && district !== 'all' ? String(district).trim().toLowerCase() : '';
+  const cleanVillage = village && village !== 'all' ? String(village).trim().toLowerCase() : '';
+  const cleanAddress = locationAddress ? String(locationAddress).trim().toLowerCase() : '';
+  const centerLat = lat !== null && lat !== '' && Number.isFinite(Number(lat)) ? Number(lat) : null;
+  const centerLng = lng !== null && lng !== '' && Number.isFinite(Number(lng)) ? Number(lng) : null;
+  const hasGeoFilter = centerLat !== null && centerLng !== null;
+  const effectiveRadiusKm = Math.max(1, Number(radiusKm) || 25);
+  const cleanSector = sector && sector !== 'all' ? String(sector).trim() : '';
+
+  const users = await User.find({
+    role: { $in: activeRoles },
+    status: { $ne: 'suspended' },
+  });
+
+  if (!cleanDistrict && !cleanVillage && !hasGeoFilter && !cleanSector) {
+    return users;
+  }
+
+  const [farmerProfiles, agentProfiles, providerProfiles, categories, services, bookings] =
+    await Promise.all([
+      FarmerProfile.find()
+        .select('userId village tehsilBlock district state location parcels referredByAgentId')
+        .lean(),
+      AgentProfile.find().select('userId coverageClusters').lean(),
+      ProviderProfile.find()
+        .select('userId primaryCategory serviceCategories serviceTags machineryFleet baseDepotLocation coverageRadiusKm')
+        .lean(),
+      cleanSector ? Category.find().lean() : Promise.resolve([]),
+      cleanSector ? Service.find().select('_id providerId category title machineryType').lean() : Promise.resolve([]),
+      cleanDistrict || cleanVillage || cleanSector
+        ? Booking.find().select('farmerId providerId serviceId parcelDetails').lean()
+        : Promise.resolve([]),
+    ]);
+
+  const farmerMap = new Map(farmerProfiles.map((p) => [String(p.userId), p]));
+  const agentMap = new Map(agentProfiles.map((p) => [String(p.userId), p]));
+  const providerMap = new Map(providerProfiles.map((p) => [String(p.userId), p]));
+
+  // Resolve sector keywords & matching serviceIds
+  let sectorKeywords = [];
+  const sectorServiceIds = new Set();
+  const sectorProviderIdsFromServices = new Set();
+
+  if (cleanSector) {
+    const lowerSec = cleanSector.toLowerCase();
+    const matchedCat = categories.find(
+      (c) =>
+        String(c._id) === cleanSector ||
+        (c.name || '').toLowerCase() === lowerSec ||
+        (c.slug || '').toLowerCase() === lowerSec
+    );
+    if (matchedCat) {
+      sectorKeywords = [
+        matchedCat.name.toLowerCase(),
+        ...(Array.isArray(matchedCat.equipmentTags)
+          ? matchedCat.equipmentTags.map((t) => String(t).toLowerCase())
+          : []),
+      ].filter(Boolean);
+    } else {
+      sectorKeywords = [lowerSec];
+    }
+
+    services.forEach((srv) => {
+      const catMatch = matchedCat && String(srv.category) === String(matchedCat._id);
+      const textMatch = sectorKeywords.some(
+        (kw) =>
+          (srv.title || '').toLowerCase().includes(kw) ||
+          (srv.machineryType || '').toLowerCase().includes(kw)
+      );
+      if (catMatch || textMatch) {
+        sectorServiceIds.add(String(srv._id));
+        if (srv.providerId) sectorProviderIdsFromServices.add(String(srv.providerId));
+      }
+    });
+  }
+
+  // Precompute farmer coordinates in matched text district/village so local providers can also match by proximity
+  const matchedDistrictFarmerCoords = [];
+  if (cleanDistrict || cleanVillage) {
+    farmerProfiles.forEach((fp) => {
+      const dMatch =
+        !cleanDistrict ||
+        (fp.district || '').toLowerCase().includes(cleanDistrict) ||
+        (fp.state || '').toLowerCase().includes(cleanDistrict);
+      const vMatch =
+        !cleanVillage ||
+        (fp.village || '').toLowerCase().includes(cleanVillage) ||
+        (fp.tehsilBlock || '').toLowerCase().includes(cleanVillage);
+      if (dMatch && vMatch && Array.isArray(fp.location?.coordinates) && fp.location.coordinates.length >= 2) {
+        matchedDistrictFarmerCoords.push([fp.location.coordinates[1], fp.location.coordinates[0]]);
+      }
+    });
+  }
+
+  const providerDistrictBookings = new Set();
+  const farmerEngagedInSector = new Set();
+
+  bookings.forEach((b) => {
+    if ((cleanDistrict || cleanVillage) && b.providerId) {
+      const bDist = (b.parcelDetails?.district || '').toLowerCase();
+      const bVil = (b.parcelDetails?.village || '').toLowerCase();
+      const bTeh = (b.parcelDetails?.tehsil || '').toLowerCase();
+      const dOk = !cleanDistrict || bDist.includes(cleanDistrict);
+      const vOk = !cleanVillage || bVil.includes(cleanVillage) || bTeh.includes(cleanVillage);
+      if (dOk && vOk) {
+        providerDistrictBookings.add(String(b.providerId));
+      }
+    }
+    if (cleanSector && b.farmerId) {
+      const srvMatch = b.serviceId && sectorServiceIds.has(String(b.serviceId));
+      const cropMatch = sectorKeywords.some((kw) =>
+        (b.parcelDetails?.cropType || '').toLowerCase().includes(kw)
+      );
+      if (srvMatch || cropMatch) {
+        farmerEngagedInSector.add(String(b.farmerId));
+      }
+    }
+  });
+
+  // Track matched farmer IDs so agents whose referred farmers match geo/sector can also be matched cleanly
+  const matchedFarmerIds = new Set();
+
+  const matchesFarmer = (uId) => {
+    const fp = farmerMap.get(uId);
+    if (!fp) return false;
+
+    if (cleanDistrict) {
+      const distOk =
+        (fp.district || '').toLowerCase().includes(cleanDistrict) ||
+        (fp.state || '').toLowerCase().includes(cleanDistrict);
+      if (!distOk) return false;
+    }
+    if (cleanVillage) {
+      const vilOk =
+        (fp.village || '').toLowerCase().includes(cleanVillage) ||
+        (fp.tehsilBlock || '').toLowerCase().includes(cleanVillage);
+      if (!vilOk) return false;
+    }
+    if (hasGeoFilter) {
+      const coordsList = [];
+      if (Array.isArray(fp.location?.coordinates) && fp.location.coordinates.length >= 2) {
+        coordsList.push([fp.location.coordinates[1], fp.location.coordinates[0]]);
+      }
+      (fp.parcels || []).forEach((prc) => {
+        if (Array.isArray(prc.coordinates?.coordinates) && prc.coordinates.coordinates.length >= 2) {
+          coordsList.push([prc.coordinates.coordinates[1], prc.coordinates.coordinates[0]]);
+        }
+      });
+      const withinRadius = coordsList.some(
+        ([fLat, fLng]) => haversineDistanceKm(centerLat, centerLng, fLat, fLng) <= effectiveRadiusKm
+      );
+      const addressFallback =
+        cleanAddress &&
+        ((fp.village && cleanAddress.includes(fp.village.toLowerCase())) ||
+          (fp.district && cleanAddress.includes(fp.district.toLowerCase())));
+      if (!withinRadius && !addressFallback) return false;
+    }
+    if (cleanSector && farmerSectorMode === 'engaged') {
+      if (!farmerEngagedInSector.has(uId)) return false;
+    }
+
+    matchedFarmerIds.add(uId);
+    return true;
+  };
+
+  // Pre-evaluate farmers if agents are included
+  if (activeRoles.includes('agent')) {
+    farmerProfiles.forEach((fp) => {
+      matchesFarmer(String(fp.userId));
+    });
+  }
+
+  const matchesProvider = (uId) => {
+    const pp = providerMap.get(uId);
+    if (!pp) return false;
+
+    if (cleanDistrict || cleanVillage) {
+      let locOk = providerDistrictBookings.has(uId);
+      if (!locOk && Array.isArray(pp.baseDepotLocation?.coordinates) && pp.baseDepotLocation.coordinates.length >= 2) {
+        const [pLng, pLat] = pp.baseDepotLocation.coordinates;
+        const provRad = Number(pp.coverageRadiusKm) || 35;
+        locOk = matchedDistrictFarmerCoords.some(
+          ([fLat, fLng]) => haversineDistanceKm(pLat, pLng, fLat, fLng) <= provRad
+        );
+      }
+      if (!locOk) return false;
+    }
+
+    if (hasGeoFilter) {
+      if (!Array.isArray(pp.baseDepotLocation?.coordinates) || pp.baseDepotLocation.coordinates.length < 2) {
+        return false;
+      }
+      const [pLng, pLat] = pp.baseDepotLocation.coordinates;
+      if (haversineDistanceKm(centerLat, centerLng, pLat, pLng) > effectiveRadiusKm) {
+        return false;
+      }
+    }
+
+    if (cleanSector) {
+      if (sectorProviderIdsFromServices.has(uId)) return true;
+      const haystack = [
+        pp.primaryCategory || '',
+        ...(pp.serviceCategories || []),
+        ...(pp.serviceTags || []),
+        ...(pp.machineryFleet || []).map((m) => `${m.machineryType || ''} ${m.model || ''}`),
+      ]
+        .join(' ')
+        .toLowerCase();
+      const secOk = sectorKeywords.some((kw) => haystack.includes(kw));
+      if (!secOk) return false;
+    }
+
+    return true;
+  };
+
+  const matchesAgent = (uId) => {
+    const ap = agentMap.get(uId);
+    const clusters = ap?.coverageClusters || [];
+
+    if (cleanDistrict) {
+      const distOk = clusters.some((c) => (c.district || '').toLowerCase().includes(cleanDistrict));
+      if (!distOk) return false;
+    }
+    if (cleanVillage) {
+      const vilOk = clusters.some(
+        (c) =>
+          (c.villageName || '').toLowerCase().includes(cleanVillage) ||
+          (c.tehsil || '').toLowerCase().includes(cleanVillage)
+      );
+      if (!vilOk) return false;
+    }
+    if (hasGeoFilter) {
+      const addressClusterMatch =
+        cleanAddress &&
+        clusters.some(
+          (c) =>
+            (c.villageName && cleanAddress.includes(c.villageName.toLowerCase())) ||
+            (c.district && cleanAddress.includes(c.district.toLowerCase()))
+        );
+      const hasReferredInsideRadius = farmerProfiles.some(
+        (fp) =>
+          fp.referredByAgentId &&
+          String(fp.referredByAgentId) === uId &&
+          matchedFarmerIds.has(String(fp.userId))
+      );
+      if (!addressClusterMatch && !hasReferredInsideRadius) return false;
+    }
+    if (cleanSector && farmerSectorMode === 'engaged') {
+      const hasSectorFarmer = farmerProfiles.some(
+        (fp) =>
+          fp.referredByAgentId &&
+          String(fp.referredByAgentId) === uId &&
+          farmerEngagedInSector.has(String(fp.userId))
+      );
+      if (!hasSectorFarmer) return false;
+    }
+
+    return true;
+  };
+
+  return users.filter((u) => {
+    const uId = String(u._id);
+    if (u.role === 'farmer') return matchesFarmer(uId);
+    if (u.role === 'provider') return matchesProvider(uId);
+    if (u.role === 'agent') return matchesAgent(uId);
+    return false;
+  });
+};
+
+const previewAdminNotificationRecipients = async (req, res, next) => {
+  try {
+    const recipients = await resolveSegmentRecipients(req.body || {});
+    const breakdown = {
+      farmers: recipients.filter((u) => u.role === 'farmer').length,
+      providers: recipients.filter((u) => u.role === 'provider').length,
+      agents: recipients.filter((u) => u.role === 'agent').length,
+    };
+    res.status(200).json({
+      success: true,
+      total: recipients.length,
+      breakdown,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 const sendAdminNotification = async (req, res, next) => {
   try {
-    const { targetType, targetRole, userId, title, body, extraData = {} } = req.body;
+    const {
+      targetType,
+      targetRole,
+      roles,
+      userId,
+      district,
+      village,
+      locationAddress,
+      lat,
+      lng,
+      radiusKm,
+      sector,
+      sectorLabel,
+      farmerSectorMode,
+      notificationType = 'system_alert',
+      title,
+      body,
+      extraData = {},
+    } = req.body;
 
     if (!title || !body) {
       return res.status(400).json({ success: false, message: 'Notification title and body are required.' });
     }
 
-    const { sendPushToTokens, sendPushToTopic } = require('../services/fcmService');
+    const { sendPushToTokens } = require('../services/fcmService');
     const Notification = require('../models/Notification');
     const User = require('../models/User');
 
+    const validNotifType = ['system_alert', 'weather_alert', 'dispatch_alert'].includes(notificationType)
+      ? notificationType
+      : 'system_alert';
+
     let recipientUsers = [];
     let dispatchType = '';
+    let segmentMeta = null;
 
     if (targetType === 'individual') {
       if (!userId) {
@@ -2541,6 +3277,39 @@ const sendAdminNotification = async (req, res, next) => {
       }
       recipientUsers = [targetUser];
       dispatchType = `individual (${targetUser.name} - ${targetUser.role})`;
+    } else if (targetType === 'segment') {
+      recipientUsers = await resolveSegmentRecipients({
+        roles,
+        district,
+        village,
+        locationAddress,
+        lat,
+        lng,
+        radiusKm,
+        sector,
+        farmerSectorMode,
+      });
+      if (recipientUsers.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'No active users matched the selected location and sector filters.',
+        });
+      }
+      const locParts = [
+        village && village !== 'all' ? village : null,
+        district && district !== 'all' ? district : null,
+        locationAddress ? `${locationAddress} (${radiusKm || 25}km)` : null,
+      ].filter(Boolean);
+      const secPart = sector && sector !== 'all' ? `Sector: ${sectorLabel || sector}` : 'All Sectors';
+      segmentMeta = {
+        roles: Array.isArray(roles) ? roles : ['farmer', 'provider', 'agent'],
+        district: district && district !== 'all' ? district : '',
+        village: village && village !== 'all' ? village : '',
+        locationAddress: locationAddress || '',
+        radiusKm: locationAddress ? Number(radiusKm) || 25 : null,
+        sector: sector && sector !== 'all' ? sectorLabel || sector : '',
+      };
+      dispatchType = `segment [${locParts.length > 0 ? locParts.join(', ') : 'All Locations'} • ${secPart}] (${recipientUsers.length} users)`;
     } else if (targetType === 'role') {
       if (!['farmer', 'agent', 'provider'].includes(targetRole)) {
         return res.status(400).json({ success: false, message: 'Valid target role required: farmer, agent, or provider.' });
@@ -2551,8 +3320,10 @@ const sendAdminNotification = async (req, res, next) => {
       recipientUsers = await User.find({ role: { $in: ['farmer', 'agent', 'provider'] }, status: { $ne: 'suspended' } });
       dispatchType = `all broadcast (${recipientUsers.length} users)`;
     } else {
-      return res.status(400).json({ success: false, message: 'Invalid targetType. Choose: individual, role, or all.' });
+      return res.status(400).json({ success: false, message: 'Invalid targetType. Choose: segment, individual, role, or all.' });
     }
+
+    const broadcastId = `bcast_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
 
     // 1. Create in-app notification records for all recipients in DB
     const notificationDocs = recipientUsers.map((u) => ({
@@ -2560,13 +3331,22 @@ const sendAdminNotification = async (req, res, next) => {
       recipientRole: u.role,
       title,
       body,
-      type: 'system_alert',
-      data: { ...extraData, sender: 'Admin Console' },
+      type: validNotifType,
+      data: {
+        ...extraData,
+        sender: 'Admin Console',
+        broadcastId,
+        recipientsCount: recipientUsers.length,
+        ...(segmentMeta ? { segment: segmentMeta } : {}),
+      },
       isRead: false,
     }));
 
     if (notificationDocs.length > 0) {
-      await Notification.insertMany(notificationDocs);
+      const inserted = await Notification.insertMany(notificationDocs);
+      inserted.forEach((doc) => {
+        emitToUser(String(doc.recipientId), 'notification', doc);
+      });
     }
 
     // 2. Collect all active FCM tokens
@@ -2589,8 +3369,9 @@ const sendAdminNotification = async (req, res, next) => {
         title,
         body,
         data: {
-          type: 'system_alert',
+          type: validNotifType,
           ...extraData,
+          ...(segmentMeta ? { segment: JSON.stringify(segmentMeta) } : {}),
         },
       });
     }
@@ -2632,12 +3413,29 @@ const sendAdminNotification = async (req, res, next) => {
 const getAdminNotificationHistory = async (req, res, next) => {
   try {
     const Notification = require('../models/Notification');
-    const recentNotifications = await Notification.find({ type: 'system_alert' })
+    const rawDocs = await Notification.find({
+      $or: [{ 'data.sender': 'Admin Console' }, { type: 'system_alert' }],
+    })
       .populate('recipientId', 'name phone role')
       .sort({ createdAt: -1 })
-      .limit(50);
+      .limit(120);
 
-    const totalSent = await Notification.countDocuments({ type: 'system_alert' });
+    // Deduplicate multi-recipient broadcasts by broadcastId while keeping legacy entries intact
+    const seenBroadcasts = new Set();
+    const recentNotifications = [];
+    for (const doc of rawDocs) {
+      const bId = doc.data?.broadcastId;
+      if (bId) {
+        if (seenBroadcasts.has(bId)) continue;
+        seenBroadcasts.add(bId);
+      }
+      recentNotifications.push(doc);
+      if (recentNotifications.length >= 30) break;
+    }
+
+    const totalSent = await Notification.countDocuments({
+      $or: [{ 'data.sender': 'Admin Console' }, { type: 'system_alert' }],
+    });
 
     res.status(200).json({
       success: true,
@@ -2990,12 +3788,16 @@ const getRoleAnalytics = async (req, res, next) => {
 
     const completedRangedBookings = rangedBookings.filter((b) => b.status === 'completed');
     const totalGmvInRange = completedRangedBookings.reduce((sum, b) => sum + (b.pricing?.totalAmount || 0), 0);
-    const platformFeeInRange = completedRangedBookings.reduce((sum, b) => sum + (b.pricing?.platformFee || 0), 0);
     const providerPayoutsGenerated = completedRangedBookings.reduce(
       (sum, b) => sum + (b.pricing?.providerPayoutAmount || 0),
       0
     );
     const agentCommissionsGenerated = rangedCommissions.reduce((sum, c) => sum + (c.commissionAmount || 0), 0);
+    const explicitPlatformFee = completedRangedBookings.reduce((sum, b) => sum + (b.pricing?.platformFee || 0), 0);
+    const platformFeeInRange = Math.max(
+      explicitPlatformFee,
+      Math.max(0, totalGmvInRange - providerPayoutsGenerated - agentCommissionsGenerated)
+    );
 
     const monthlySeries = buildMonthlyRoleSeries(farmerUsers, agentUsers, providerUsers, allBookings);
 
@@ -3423,7 +4225,281 @@ const getRoleAnalytics = async (req, res, next) => {
   }
 };
 
+const VALID_STAFF_PERMISSIONS = new Set([
+  'dashboard',
+  'verification',
+  'farmers',
+  'agents',
+  'providers',
+  'bookings',
+  'finance',
+  'catalog',
+  'notifications',
+  'settings',
+  'staff_management',
+  'audit_logs',
+]);
+
+const sanitizeStaffPermissions = (perms) => {
+  if (!Array.isArray(perms)) return ['dashboard'];
+  const cleaned = [...new Set(perms.map((p) => String(p).trim()).filter((p) => VALID_STAFF_PERMISSIONS.has(p)))];
+  return cleaned.length > 0 ? cleaned : ['dashboard'];
+};
+
+// Staff & Access Roles Management
+const getStaffList = async (req, res, next) => {
+  try {
+    const members = await User.find({ role: { $in: ['admin', 'staff'] } })
+      .select('name email phone role staffRoleTitle accessPermissions status lastLoginAt createdAt')
+      .sort({ role: 1, createdAt: -1 })
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: members.length,
+      staff: members,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const createStaffMember = async (req, res, next) => {
+  try {
+    const {
+      name,
+      email,
+      phone,
+      password,
+      staffRoleTitle = 'Operations Staff',
+      accessPermissions = ['dashboard'],
+    } = req.body;
+
+    if (!name || !email || !phone || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Name, email, phone number, and initial password are required.',
+      });
+    }
+    if (String(password).length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Password must be at least 6 characters.',
+      });
+    }
+
+    const cleanEmail = String(email).trim().toLowerCase();
+    const cleanPhone = phone.trim().startsWith('+91')
+      ? phone.trim()
+      : `+91${phone.trim().replace(/^0+/, '')}`;
+
+    const existing = await User.findOne({
+      $or: [{ email: cleanEmail }, { phone: cleanPhone }],
+    });
+    if (existing) {
+      return res.status(409).json({
+        success: false,
+        message: `A user with that email (${cleanEmail}) or phone (${cleanPhone}) already exists.`,
+      });
+    }
+
+    const permissions = sanitizeStaffPermissions(accessPermissions);
+
+    const staffUser = await User.create({
+      name: name.trim(),
+      email: cleanEmail,
+      phone: cleanPhone,
+      password,
+      role: 'staff',
+      staffRoleTitle: String(staffRoleTitle || 'Operations Staff').trim(),
+      accessPermissions: permissions,
+      status: 'active',
+    });
+
+    await AuditLog.create({
+      adminId: req.user._id,
+      adminEmail: req.user.email || '',
+      action: 'STAFF_CREATED',
+      targetType: 'staff',
+      targetId: staffUser._id,
+      details: {
+        staffName: staffUser.name,
+        staffEmail: staffUser.email,
+        staffPhone: staffUser.phone,
+        staffRoleTitle: staffUser.staffRoleTitle,
+        accessPermissions: permissions,
+      },
+      ipAddress: req.ip || '',
+    });
+
+    res.status(201).json({
+      success: true,
+      message: `Staff member "${staffUser.name}" created with ${permissions.length} module permission(s).`,
+      staffMember: {
+        _id: staffUser._id,
+        name: staffUser.name,
+        email: staffUser.email,
+        phone: staffUser.phone,
+        role: staffUser.role,
+        staffRoleTitle: staffUser.staffRoleTitle,
+        accessPermissions: staffUser.accessPermissions,
+        status: staffUser.status,
+        createdAt: staffUser.createdAt,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const updateStaffMember = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { name, email, phone, password, staffRoleTitle, accessPermissions, status } = req.body;
+
+    const target = await User.findById(id).select('+password');
+    if (!target || !['admin', 'staff'].includes(target.role)) {
+      return res.status(404).json({ success: false, message: 'Staff member not found.' });
+    }
+
+    if (target.role === 'admin' && String(target._id) !== String(req.user._id) && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Only a Superadmin can modify another Superadmin account.',
+      });
+    }
+
+    if (String(target._id) === String(req.user._id) && status === 'suspended') {
+      return res.status(400).json({
+        success: false,
+        message: 'You cannot suspend your own currently logged-in account.',
+      });
+    }
+
+    const beforeSnapshot = {
+      name: target.name,
+      email: target.email,
+      staffRoleTitle: target.staffRoleTitle,
+      accessPermissions: [...(target.accessPermissions || [])],
+      status: target.status,
+    };
+
+    if (name) target.name = name.trim();
+    if (email) target.email = email.trim().toLowerCase();
+    if (phone) {
+      target.phone = phone.trim().startsWith('+91')
+        ? phone.trim()
+        : `+91${phone.trim().replace(/^0+/, '')}`;
+    }
+    if (password && String(password).trim().length >= 6) {
+      target.password = String(password).trim();
+    }
+    if (staffRoleTitle !== undefined) {
+      target.staffRoleTitle = String(staffRoleTitle).trim();
+    }
+    if (target.role === 'staff' && accessPermissions !== undefined) {
+      target.accessPermissions = sanitizeStaffPermissions(accessPermissions);
+    }
+    if (status && ['active', 'suspended'].includes(status)) {
+      target.status = status;
+    }
+
+    await target.save();
+
+    await AuditLog.create({
+      adminId: req.user._id,
+      adminEmail: req.user.email || '',
+      action: 'STAFF_UPDATED',
+      targetType: 'staff',
+      targetId: target._id,
+      details: {
+        staffName: target.name,
+        staffEmail: target.email,
+        before: beforeSnapshot,
+        after: {
+          name: target.name,
+          email: target.email,
+          staffRoleTitle: target.staffRoleTitle,
+          accessPermissions: target.accessPermissions,
+          status: target.status,
+          passwordReset: Boolean(password && String(password).trim().length >= 6),
+        },
+      },
+      ipAddress: req.ip || '',
+    });
+
+    res.status(200).json({
+      success: true,
+      message: `Updated "${target.name}" successfully.`,
+      staffMember: {
+        _id: target._id,
+        name: target.name,
+        email: target.email,
+        phone: target.phone,
+        role: target.role,
+        staffRoleTitle: target.staffRoleTitle,
+        accessPermissions: target.accessPermissions,
+        status: target.status,
+        lastLoginAt: target.lastLoginAt,
+        createdAt: target.createdAt,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const deleteStaffMember = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const target = await User.findById(id);
+    if (!target || target.role !== 'staff') {
+      return res.status(404).json({
+        success: false,
+        message: 'Staff account not found (Superadmin accounts cannot be deleted).',
+      });
+    }
+    if (String(target._id) === String(req.user._id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'You cannot delete your own account.',
+      });
+    }
+
+    const removedMeta = {
+      staffName: target.name,
+      staffEmail: target.email,
+      staffPhone: target.phone,
+      staffRoleTitle: target.staffRoleTitle,
+      accessPermissions: target.accessPermissions,
+    };
+
+    await User.findByIdAndDelete(id);
+
+    await AuditLog.create({
+      adminId: req.user._id,
+      adminEmail: req.user.email || '',
+      action: 'STAFF_DELETED',
+      targetType: 'staff',
+      targetId: target._id,
+      details: removedMeta,
+      ipAddress: req.ip || '',
+    });
+
+    res.status(200).json({
+      success: true,
+      message: `Staff account "${removedMeta.staffName}" removed.`,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
+  getStaffList,
+  createStaffMember,
+  updateStaffMember,
+  deleteStaffMember,
   getRoleAnalytics,
   getReferralAnalytics,
   getRazorpaySettings,
@@ -3431,6 +4507,7 @@ module.exports = {
   getBookingConfig,
   updateBookingConfig,
   sendAdminNotification,
+  previewAdminNotificationRecipients,
   getAdminNotificationHistory,
   getDashboardKpis,
   getVerificationQueue,
@@ -3453,6 +4530,7 @@ module.exports = {
   toggleUserStatus,
   getAllBookings,
   assignBookingProvider,
+  resolveBookingDispute,
   getPayoutRequests,
   processPayoutRequest,
   getAllTransactions,

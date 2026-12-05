@@ -94,9 +94,19 @@ const serviceSchema = new mongoose.Schema(
       default: '',
     },
     galleryUrls: [{ type: String }],
+    equipments: [
+      {
+        name: { type: String, required: true, trim: true },
+        specification: { type: String, default: '', trim: true },
+        documentTitle: { type: String, required: true, trim: true },
+        documentUrl: { type: String, required: true, trim: true },
+        uploadedAt: { type: Date, default: Date.now },
+      },
+    ],
     supportingDocuments: [
       {
         title: { type: String, required: true, trim: true },
+        equipmentName: { type: String, default: '', trim: true },
         fileUrl: { type: String, required: true },
         uploadedAt: { type: Date, default: Date.now },
       },

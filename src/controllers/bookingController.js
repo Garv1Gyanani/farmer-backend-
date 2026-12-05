@@ -6,6 +6,27 @@ const Review = require('../models/Review');
 const ProviderProfile = require('../models/ProviderProfile');
 const Wallet = require('../models/Wallet');
 const Transaction = require('../models/Transaction');
+const SystemSetting = require('../models/SystemSetting');
+
+const resolveCommissionRates = async () => {
+  const setting = await SystemSetting.findOne({ key: 'booking_config' }).lean();
+  const rawProvComm = Number(setting?.value?.providerCommissionPercent);
+  const rawAgentComm = Number(setting?.value?.agentCommissionPercent);
+
+  const providerCommissionPercent = Number.isFinite(rawProvComm)
+    ? Math.min(100, Math.max(0, rawProvComm))
+    : 15;
+  const agentCommissionPercent = Number.isFinite(rawAgentComm)
+    ? Math.min(providerCommissionPercent, Math.max(0, rawAgentComm))
+    : Math.min(providerCommissionPercent, 10);
+  const providerPayoutPercent = Math.max(0, 100 - providerCommissionPercent);
+
+  return {
+    providerCommissionPercent,
+    providerPayoutPercent,
+    agentCommissionPercent,
+  };
+};
 const { generateInvoicePDF, generateWorkCertificatePDF } = require('../services/pdfService');
 const { emitToRole, emitToUser, broadcastEvent } = require('../socket/socketHandler');
 const {
@@ -229,7 +250,20 @@ const checkout = async (req, res, next) => {
       razorpaySignature,
     } = req.body;
 
+    if (paymentMethod === 'cash_post_service' || paymentMethod === 'post_inspection_cash') {
+      return res.status(400).json({
+        success: false,
+        message:
+          'Full advance payment is required before service. Funds are held safely in Admin Escrow and refunded in full if cancelled.',
+      });
+    }
+
     const farmerProfile = await FarmerProfile.findOne({ userId: req.user._id });
+    const {
+      providerCommissionPercent,
+      providerPayoutPercent,
+      agentCommissionPercent,
+    } = await resolveCommissionRates();
     const createdBookings = [];
 
     // Case 1: Direct single service instant booking
@@ -245,10 +279,12 @@ const checkout = async (req, res, next) => {
       const taxes = 0;
       const totalAmount = baseAmount;
 
-      // Distribution logic (10% referral commission only if farmer was referred by an agent)
+      // Dynamic commission & payout split configured from Admin Panel
       const hasReferredAgent = Boolean(farmerProfile && farmerProfile.referredByAgentId);
-      const agentCommissionAmount = hasReferredAgent ? Math.round(baseAmount * 0.10) : 0;
-      const providerPayoutAmount = Math.round(baseAmount * 0.85); // 85%
+      const agentCommissionAmount = hasReferredAgent
+        ? Math.round(baseAmount * (agentCommissionPercent / 100))
+        : 0;
+      const providerPayoutAmount = Math.round(baseAmount * (providerPayoutPercent / 100));
 
       const bookingNumber = await generateBookingNumber();
       const startOtp = generateStartOtp();
@@ -305,6 +341,8 @@ const checkout = async (req, res, next) => {
           platformFee,
           taxes,
           totalAmount,
+          providerCommissionPercent,
+          agentCommissionPercent: hasReferredAgent ? agentCommissionPercent : 0,
           agentCommissionAmount,
           providerPayoutAmount,
         },
@@ -403,8 +441,12 @@ const checkout = async (req, res, next) => {
             platformFee,
             taxes,
             totalAmount,
-            agentCommissionAmount: hasReferredAgent ? Math.round(baseAmount * 0.10) : 0,
-            providerPayoutAmount: Math.round(baseAmount * 0.85),
+            providerCommissionPercent,
+            agentCommissionPercent: hasReferredAgent ? agentCommissionPercent : 0,
+            agentCommissionAmount: hasReferredAgent
+              ? Math.round(baseAmount * (agentCommissionPercent / 100))
+              : 0,
+            providerPayoutAmount: Math.round(baseAmount * (providerPayoutPercent / 100)),
           },
           payment: {
             method: paymentMethod,
@@ -617,15 +659,26 @@ const cancelBooking = async (req, res, next) => {
       bookingId: id,
       to: STATUS.CANCELLED,
       actor: req.user,
-      note: `Booking cancelled: ${reason}`,
+      note: `Booking cancelled: ${reason}. Full escrow refund initiated to farmer.`,
       set: {
         cancellationReason: reason,
-        'payment.status': 'refunded',
       },
     });
 
-    // Handle refund
-    await refundBooking(id);
+    // Refund escrow-locked amount back to farmer
+    const refundResult = await refundBooking(id);
+    if (refundResult?.status) {
+      updatedBooking.payment.status = refundResult.status;
+    }
+
+    await notifyUser({
+      userId: updatedBooking.farmerId,
+      bookingId: updatedBooking._id,
+      eventType: EVENTS.BOOKING_CANCELLED || 'booking_cancelled',
+      title: '💰 Booking Cancelled & Escrow Refunded',
+      message: `Booking #${updatedBooking.bookingNumber} has been cancelled and ₹${updatedBooking.pricing?.totalAmount || 0} has been refunded from Admin Escrow.`,
+      data: { bookingId: String(updatedBooking._id), paymentStatus: updatedBooking.payment.status },
+    });
 
     // Notify participants
     if (updatedBooking.providerId) {
@@ -1222,8 +1275,17 @@ const extendBookingTime = async (req, res, next) => {
       });
     }
 
-    const providerExtra = Math.round(extAmount * 0.85);
-    const agentExtra = booking.agentId ? Math.round(extAmount * 0.10) : 0;
+    const fallbackRates = await resolveCommissionRates();
+    const activeProvCommPct = Number.isFinite(Number(booking.pricing?.providerCommissionPercent))
+      ? Number(booking.pricing.providerCommissionPercent)
+      : fallbackRates.providerCommissionPercent;
+    const activePayoutPct = Math.max(0, 100 - activeProvCommPct);
+    const activeAgentCommPct = Number.isFinite(Number(booking.pricing?.agentCommissionPercent))
+      ? Number(booking.pricing.agentCommissionPercent)
+      : fallbackRates.agentCommissionPercent;
+
+    const providerExtra = Math.round(extAmount * (activePayoutPct / 100));
+    const agentExtra = booking.agentId ? Math.round(extAmount * (activeAgentCommPct / 100)) : 0;
 
     booking.extensionHours = (booking.extensionHours || 0) + extHours;
     booking.extensions = booking.extensions || [];
@@ -1281,6 +1343,133 @@ const extendBookingTime = async (req, res, next) => {
   }
 };
 
+// Raise Machinery Breakdown Dispute & Optional Alternative Service Booking Request
+const raiseBookingDispute = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const {
+      reason = 'machinery_breakdown',
+      description = '',
+      evidencePhotoUrl = '',
+      requestAlternativeService = true,
+    } = req.body;
+
+    const booking = await Booking.findById(id)
+      .populate('serviceId', 'title machineryType')
+      .populate('providerId', 'name phone');
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'Booking not found.' });
+    }
+
+    if (String(booking.farmerId) !== String(req.user._id)) {
+      return res.status(403).json({ success: false, message: 'Only the farmer who created this booking can raise a dispute.' });
+    }
+
+    if (![STATUS.ACCEPTED, STATUS.IN_PROGRESS, STATUS.COMPLETION_PENDING].includes(booking.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot raise a machinery breakdown dispute when booking status is "${booking.status}".`,
+      });
+    }
+
+    if (booking.dispute?.status === 'open') {
+      return res.status(409).json({
+        success: false,
+        message: 'An open dispute is already under Admin review for this booking.',
+        booking,
+      });
+    }
+
+    const setting = await SystemSetting.findOne({ key: 'booking_config' }).lean();
+    const configuredAltCharge = Math.max(0, Number(setting?.value?.alternativeServiceCharge ?? 0) || 0);
+    const wantsAlternative = Boolean(requestAlternativeService);
+
+    booking.dispute = {
+      status: 'open',
+      reason: String(reason || 'machinery_breakdown').trim(),
+      description: String(description || '').trim(),
+      evidencePhotoUrl: String(evidencePhotoUrl || '').trim(),
+      requestAlternativeService: wantsAlternative,
+      quotedAlternativeCharge: wantsAlternative ? configuredAltCharge : 0,
+      appliedAlternativeCharge: 0,
+      previousProviderId: booking.providerId?._id || booking.providerId || null,
+      replacementProviderId: null,
+      raisedAt: new Date(),
+      resolvedAt: null,
+      resolvedBy: null,
+      adminNotes: '',
+    };
+
+    const altNote = wantsAlternative
+      ? ` Alternative service provider requested (configured fee: ₹${configuredAltCharge}).`
+      : '';
+
+    booking.timeline.push({
+      status: booking.status,
+      note: `Farmer raised machinery breakdown dispute (${booking.dispute.reason.replace(/_/g, ' ')}).${altNote}`,
+      updatedBy: req.user._id,
+      actorRole: 'farmer',
+      timestamp: new Date(),
+    });
+
+    await booking.save();
+
+    const serviceTitle = booking.serviceId?.title || 'Agri Service';
+
+    emitToRole('admin', 'booking_dispute_raised', {
+      bookingId: String(booking._id),
+      bookingNumber: booking.bookingNumber,
+      serviceTitle,
+      reason: booking.dispute.reason,
+      description: booking.dispute.description,
+      requestAlternativeService: wantsAlternative,
+      quotedAlternativeCharge: booking.dispute.quotedAlternativeCharge,
+      raisedAt: booking.dispute.raisedAt,
+    });
+
+    await notifyAdmins({
+      bookingId: booking._id,
+      eventType: EVENTS.SYSTEM_ALERT || 'system_alert',
+      title: `⚠️ Machinery Breakdown Dispute — #${booking.bookingNumber}`,
+      message: `Farmer reported "${booking.dispute.reason.replace(/_/g, ' ')}" on ${serviceTitle}.${wantsAlternative ? ' Alternative provider dispatch requested.' : ''}`,
+      data: {
+        type: 'booking_dispute_raised',
+        bookingId: String(booking._id),
+        bookingNumber: booking.bookingNumber,
+      },
+    });
+
+    if (booking.providerId) {
+      const provId = booking.providerId._id || booking.providerId;
+      await notifyUser({
+        userId: provId,
+        bookingId: booking._id,
+        eventType: EVENTS.SYSTEM_ALERT || 'system_alert',
+        title: `⚠️ Machinery Breakdown Reported (#${booking.bookingNumber})`,
+        message: `Farmer raised a service breakdown dispute on ${serviceTitle}. Admin operations will review and coordinate next steps.`,
+        data: {
+          type: 'booking_dispute_raised',
+          bookingId: String(booking._id),
+          bookingNumber: booking.bookingNumber,
+        },
+      });
+    }
+
+    broadcastBookingUpdate(booking, { disputeStatus: 'open' });
+
+    res.status(200).json({
+      success: true,
+      message: wantsAlternative
+        ? 'Dispute submitted. Admin will review and assign an alternative service provider.'
+        : 'Dispute submitted to Admin for review.',
+      booking,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getCart,
   addToCart,
@@ -1294,6 +1483,7 @@ module.exports = {
   cancelBooking,
   confirmCompletion,
   rateBooking,
+  raiseBookingDispute,
   downloadInvoice,
   downloadWorkCertificate,
   createPaymentOrder,

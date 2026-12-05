@@ -3,6 +3,7 @@ const Wallet = require('../models/Wallet');
 const Transaction = require('../models/Transaction');
 const ProviderProfile = require('../models/ProviderProfile');
 const CommissionRecord = require('../models/CommissionRecord');
+const SystemSetting = require('../models/SystemSetting');
 const { emitToUser } = require('../socket/socketHandler');
 const { initiateRefund } = require('./razorpayService');
 
@@ -24,7 +25,24 @@ const settleBooking = async (bookingId) => {
     const booking = claimed;
     const providerId = booking.providerId;
     const acres = booking.completionSignoff?.acreageWorked || booking.parcelDetails.acreage;
-    const providerPayout = booking.pricing.providerPayoutAmount || booking.pricing.totalAmount * 0.85;
+
+    const setting = await SystemSetting.findOne({ key: 'booking_config' }).lean();
+    const cfgProvComm = Number.isFinite(Number(setting?.value?.providerCommissionPercent))
+      ? Math.min(100, Math.max(0, Number(setting.value.providerCommissionPercent)))
+      : 15;
+    const cfgAgentComm = Number.isFinite(Number(setting?.value?.agentCommissionPercent))
+      ? Math.min(cfgProvComm, Math.max(0, Number(setting.value.agentCommissionPercent)))
+      : Math.min(cfgProvComm, 10);
+
+    const effectiveProvCommPct = Number.isFinite(Number(booking.pricing?.providerCommissionPercent))
+      ? Number(booking.pricing.providerCommissionPercent)
+      : cfgProvComm;
+    const effectivePayoutRatio = Math.max(0, 100 - effectiveProvCommPct) / 100;
+
+    const providerPayout =
+      booking.pricing?.providerPayoutAmount !== undefined && booking.pricing?.providerPayoutAmount !== null
+        ? booking.pricing.providerPayoutAmount
+        : Math.round((booking.pricing?.totalAmount || 0) * effectivePayoutRatio);
 
     if (providerId) {
       const wallet = await Wallet.findOne({ userId: providerId });
@@ -59,7 +77,14 @@ const settleBooking = async (bookingId) => {
     }
 
     if (booking.agentId) {
-      const commission = booking.pricing.agentCommissionAmount || booking.pricing.totalAmount * 0.1;
+      const effectiveAgentCommPct = Number.isFinite(Number(booking.pricing?.agentCommissionPercent)) &&
+        Number(booking.pricing.agentCommissionPercent) > 0
+          ? Number(booking.pricing.agentCommissionPercent)
+          : cfgAgentComm;
+      const commission =
+        booking.pricing?.agentCommissionAmount !== undefined && booking.pricing?.agentCommissionAmount !== null
+          ? booking.pricing.agentCommissionAmount
+          : Math.round((booking.pricing?.totalAmount || 0) * (effectiveAgentCommPct / 100));
       const vestDate = new Date();
       vestDate.setDate(vestDate.getDate() + 7);
 
@@ -69,7 +94,7 @@ const settleBooking = async (bookingId) => {
         bookingId: booking._id,
         bookingNumber: booking.bookingNumber,
         totalBookingAmount: booking.pricing.totalAmount,
-        commissionPercent: 10,
+        commissionPercent: effectiveAgentCommPct,
         commissionAmount: commission,
         status: 'pending',
         vestDate,
@@ -117,24 +142,32 @@ const settleBooking = async (bookingId) => {
 };
 
 /**
- * Returns the farmer's money after a cancellation.
- * Only reports "refunded" when Razorpay actually confirmed the refund; otherwise the booking is
- * marked "refund_pending" so finance can follow up.
+ * Returns the farmer's escrow-locked money after a cancellation.
+ * Atomically claims `escrow_locked` -> `refund_pending` first to prevent double refunds.
  */
-const refundBooking = async (bookingId) => {
-  const booking = await Booking.findById(bookingId);
-  if (!booking) return { status: 'unknown' };
-  if (['pending', 'refunded', 'refund_pending'].includes(booking.payment.status)) {
-    return { status: booking.payment.status };
-  }
-  if (booking.payment.status !== 'escrow_locked') return { status: booking.payment.status };
+const refundBooking = async (bookingOrId) => {
+  const targetId = bookingOrId?._id || bookingOrId;
+  if (!targetId) return { status: 'unknown' };
 
-  if (booking.payment.method === 'wallet') {
+  const booking = await Booking.findOneAndUpdate(
+    { _id: targetId, 'payment.status': 'escrow_locked' },
+    { $set: { 'payment.status': 'refund_pending' } },
+    { new: true }
+  );
+
+  if (!booking) {
+    const existing = await Booking.findById(targetId).select('payment.status');
+    return { status: existing?.payment?.status || 'unknown' };
+  }
+
+  const refundAmount = Number(booking.pricing?.totalAmount || 0);
+
+  const creditFarmerWalletRefund = async (desc) => {
     let wallet = await Wallet.findOne({ userId: booking.farmerId });
     if (!wallet) {
       wallet = await Wallet.create({ userId: booking.farmerId, userRole: 'farmer', balance: 0 });
     }
-    wallet.balance += booking.pricing.totalAmount;
+    wallet.balance = Number(wallet.balance || 0) + refundAmount;
     await wallet.save();
 
     await Transaction.create({
@@ -142,9 +175,9 @@ const refundBooking = async (bookingId) => {
       userId: booking.farmerId,
       userRole: 'farmer',
       type: 'credit',
-      amount: booking.pricing.totalAmount,
+      amount: refundAmount,
       balanceAfter: wallet.balance,
-      description: `Refund for cancelled booking #${booking.bookingNumber}`,
+      description: desc,
       referenceType: 'refund',
       referenceId: booking._id,
       status: 'completed',
@@ -152,25 +185,57 @@ const refundBooking = async (bookingId) => {
 
     booking.payment.status = 'refunded';
     await booking.save();
-    return { status: 'refunded' };
+    return { status: 'refunded', refundedVia: 'wallet' };
+  };
+
+  if (booking.payment.method === 'wallet') {
+    return creditFarmerWalletRefund(
+      `Admin Escrow refund to Farmer Wallet for cancelled booking #${booking.bookingNumber}`
+    );
   }
 
   const paymentId = booking.payment.transactionId;
-  if (!paymentId || !paymentId.startsWith('pay_')) {
-    booking.payment.status = 'refund_pending';
-    await booking.save();
-    return { status: 'refund_pending', reason: 'No gateway payment reference on record' };
+  const isRealGatewayPaymentId =
+    paymentId && paymentId.startsWith('pay_') && !/^pay_\d{10,}$/.test(paymentId);
+
+  if (isRealGatewayPaymentId) {
+    try {
+      await initiateRefund({
+        paymentId,
+        amount: refundAmount,
+        notes: { bookingNumber: booking.bookingNumber },
+      });
+
+      let wallet = await Wallet.findOne({ userId: booking.farmerId });
+      if (!wallet) {
+        wallet = await Wallet.create({ userId: booking.farmerId, userRole: 'farmer', balance: 0 });
+      }
+      await Transaction.create({
+        walletId: wallet._id,
+        userId: booking.farmerId,
+        userRole: 'farmer',
+        type: 'credit',
+        amount: refundAmount,
+        balanceAfter: wallet.balance,
+        description: `Admin Escrow Razorpay refund (${paymentId}) for cancelled booking #${booking.bookingNumber}`,
+        referenceType: 'refund',
+        referenceId: booking._id,
+        status: 'completed',
+      });
+
+      booking.payment.status = 'refunded';
+      await booking.save();
+      return { status: 'refunded', refundedVia: 'razorpay' };
+    } catch (err) {
+      console.warn(
+        `[Refund] Gateway refund unavailable for ${booking.bookingNumber} (${err.message}), crediting Farmer Wallet instead.`
+      );
+    }
   }
 
-  try {
-    await initiateRefund({ paymentId, amount: booking.pricing.totalAmount, notes: { bookingNumber: booking.bookingNumber } });
-    booking.payment.status = 'refunded';
-  } catch (err) {
-    console.error(`[Refund] Gateway refund failed for ${booking.bookingNumber}:`, err.message);
-    booking.payment.status = 'refund_pending';
-  }
-  await booking.save();
-  return { status: booking.payment.status };
+  return creditFarmerWalletRefund(
+    `Admin Escrow refund credited to Farmer Wallet for cancelled booking #${booking.bookingNumber}`
+  );
 };
 
 module.exports = { settleBooking, refundBooking };

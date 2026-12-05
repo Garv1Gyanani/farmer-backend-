@@ -1219,6 +1219,7 @@ const createProviderService = async (req, res, next) => {
       category,
       description,
       machineryType,
+      equipments,
       pricingModel,
       basePrice,
       minUnits,
@@ -1229,10 +1230,19 @@ const createProviderService = async (req, res, next) => {
       additionalDocuments,
     } = req.body;
 
-    if (!title || !category || !basePrice || !machineryType) {
+    const rawEquipments = Array.isArray(equipments) ? equipments : [];
+    const derivedEquipmentNames =
+      rawEquipments.length > 0
+        ? []
+        : String(machineryType || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+    if (!title || !category || !basePrice || (rawEquipments.length === 0 && derivedEquipmentNames.length === 0)) {
       return res.status(400).json({
         success: false,
-        message: 'Title, category, machineryType, and basePrice are required.',
+        message: 'Title, category, basePrice, and at least one listed equipment are required.',
       });
     }
 
@@ -1256,13 +1266,89 @@ const createProviderService = async (req, res, next) => {
       : Array.isArray(additionalDocuments)
       ? additionalDocuments
       : [];
-    const sanitizedSupportingDocs = rawSupportingDocs
-      .filter((d) => d && d.fileUrl && String(d.fileUrl).trim())
-      .map((d) => ({
-        title: (d.title || d.name || 'Service Document').toString().trim(),
-        fileUrl: String(d.fileUrl).trim(),
-        uploadedAt: new Date(),
-      }));
+
+    const normalizedEquipments =
+      rawEquipments.length > 0
+        ? rawEquipments
+            .map((item) => ({
+              name: String(item?.name || item?.machineryType || '').trim(),
+              specification: String(item?.specification || '').trim(),
+              documentTitle: String(item?.documentTitle || item?.docTitle || '').trim(),
+              documentUrl: String(item?.documentUrl || item?.fileUrl || '').trim(),
+            }))
+            .filter((item) => item.name.length > 0)
+        : derivedEquipmentNames.map((eqName, idx) => {
+            const matchedDoc =
+              rawSupportingDocs.find(
+                (d) =>
+                  d &&
+                  d.equipmentName &&
+                  String(d.equipmentName).trim().toLowerCase() === eqName.toLowerCase()
+              ) || rawSupportingDocs[idx];
+            return {
+              name: eqName,
+              specification: '',
+              documentTitle: matchedDoc?.title ? String(matchedDoc.title).trim() : `${eqName} Document`,
+              documentUrl: matchedDoc?.fileUrl ? String(matchedDoc.fileUrl).trim() : '',
+            };
+          });
+
+    if (normalizedEquipments.length === 0) {
+      return res.status(400).json({
+        success: false,
+        code: 'EQUIPMENT_REQUIRED',
+        message: 'Please list at least one equipment for this service.',
+      });
+    }
+
+    const missingDocEquipments = normalizedEquipments.filter((e) => !e.documentUrl).map((e) => e.name);
+    if (missingDocEquipments.length > 0) {
+      return res.status(400).json({
+        success: false,
+        code: 'EQUIPMENT_DOCUMENTS_REQUIRED',
+        message: `Please provide a separate document for each listed equipment. Missing document for: ${missingDocEquipments.join(', ')}`,
+      });
+    }
+
+    const seenDocUrls = new Set();
+    for (const eq of normalizedEquipments) {
+      if (seenDocUrls.has(eq.documentUrl)) {
+        return res.status(400).json({
+          success: false,
+          code: 'DUPLICATE_EQUIPMENT_DOCUMENT',
+          message: `Duplicate document detected for "${eq.name}". Each listed equipment must have its own separate uploaded document.`,
+        });
+      }
+      seenDocUrls.add(eq.documentUrl);
+    }
+
+    const now = new Date();
+    const equipmentDocsList = normalizedEquipments.map((eq) => ({
+      name: eq.name,
+      specification: eq.specification,
+      documentTitle: eq.documentTitle || `${eq.name} Proof`,
+      documentUrl: eq.documentUrl,
+      uploadedAt: now,
+    }));
+
+    const sanitizedSupportingDocs = [
+      ...equipmentDocsList.map((eq) => ({
+        title: `${eq.name} — ${eq.documentTitle}`,
+        equipmentName: eq.name,
+        fileUrl: eq.documentUrl,
+        uploadedAt: now,
+      })),
+      ...rawSupportingDocs
+        .filter((d) => d && d.fileUrl && !seenDocUrls.has(String(d.fileUrl).trim()))
+        .map((d) => ({
+          title: (d.title || d.name || 'Service Document').toString().trim(),
+          equipmentName: d.equipmentName ? String(d.equipmentName).trim() : '',
+          fileUrl: String(d.fileUrl).trim(),
+          uploadedAt: now,
+        })),
+    ];
+
+    const resolvedMachineryType = normalizedEquipments.map((e) => e.name).join(', ');
 
     const categoryDoc = await Category.findById(category).select('name').lean();
     const categoryLabel = categoryDoc?.name ? String(categoryDoc.name).trim() : '';
@@ -1271,7 +1357,8 @@ const createProviderService = async (req, res, next) => {
       title: title.trim(),
       category,
       description: description ? description.trim() : '',
-      machineryType: machineryType.trim(),
+      machineryType: resolvedMachineryType,
+      equipments: equipmentDocsList,
       pricingModel: pricingModel || 'per_hour',
       basePrice: Number(basePrice),
       minUnits: Number(minUnits) || 1,

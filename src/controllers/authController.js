@@ -13,6 +13,7 @@ const getRoleLabel = (role) => {
     case 'provider': return 'Service Provider';
     case 'agent': return 'Village Agent';
     case 'admin': return 'Administrator';
+    case 'staff': return 'Admin Staff';
     default: return role;
   }
 };
@@ -257,6 +258,8 @@ const register = async (req, res, next) => {
         phone: user.phone,
         email: user.email,
         role: user.role,
+        staffRoleTitle: user.staffRoleTitle || '',
+        accessPermissions: user.accessPermissions || [],
         status: user.status,
         preferredLanguage: user.preferredLanguage,
         avatarUrl: user.avatarUrl,
@@ -357,6 +360,8 @@ const login = async (req, res, next) => {
         phone: user.phone,
         email: user.email,
         role: user.role,
+        staffRoleTitle: user.staffRoleTitle || '',
+        accessPermissions: user.accessPermissions || [],
         status: user.status,
         preferredLanguage: user.preferredLanguage,
         avatarUrl: user.avatarUrl,
@@ -614,6 +619,8 @@ const verifyOtp = async (req, res, next) => {
         phone: user.phone,
         email: user.email,
         role: user.role,
+        staffRoleTitle: user.staffRoleTitle || '',
+        accessPermissions: user.accessPermissions || [],
         status: user.status,
         preferredLanguage: user.preferredLanguage,
         avatarUrl: user.avatarUrl,

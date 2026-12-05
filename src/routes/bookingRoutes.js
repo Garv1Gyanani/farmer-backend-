@@ -11,6 +11,7 @@ const {
   cancelBooking,
   confirmCompletion,
   rateBooking,
+  raiseBookingDispute,
   downloadInvoice,
   downloadWorkCertificate,
   createPaymentOrder,
@@ -41,5 +42,6 @@ router.post('/:id/extend/request', requestBookingExtension);
 router.post('/:id/extend/pay', extendBookingTime);
 router.post('/:id/extend', extendBookingTime);
 router.post('/:id/rate', rateBooking);
+router.post('/:id/dispute', raiseBookingDispute);
 
 module.exports = router;

@@ -90,4 +90,106 @@ const optionalProtect = async (req, res, next) => {
   next();
 };
 
-module.exports = { protect, optionalProtect, authorize };
+const requirePermission = (...requiredPermissions) => {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({ success: false, message: 'Not authenticated.' });
+    }
+    // Superadmins ('admin') have unrestricted full access
+    if (req.user.role === 'admin') {
+      return next();
+    }
+    if (req.user.role !== 'staff') {
+      return res.status(403).json({
+        success: false,
+        message: 'Console access requires Superadmin or Staff privileges.',
+      });
+    }
+    const granted = Array.isArray(req.user.accessPermissions) ? req.user.accessPermissions : [];
+    if (granted.includes('ALL') || requiredPermissions.some((perm) => granted.includes(perm))) {
+      return next();
+    }
+    return res.status(403).json({
+      success: false,
+      message: `Access denied. Your staff role (${req.user.staffRoleTitle || 'Staff'}) lacks required permission: [${requiredPermissions.join(', ')}].`,
+    });
+  };
+};
+
+// Automatically ensures every successful state-changing request by any Staff or Superadmin is recorded in AuditLog
+const auditAdminMutations = (req, res, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    return next();
+  }
+  // Skip read-only preview endpoints
+  if (req.path === '/notifications/preview') {
+    return next();
+  }
+
+  const requestStartedAt = new Date();
+  res.on('finish', async () => {
+    try {
+      if (res.statusCode < 200 || res.statusCode >= 300 || !req.user) return;
+      const AuditLog = require('../models/AuditLog');
+
+      // Enrich any AuditLog entries created during this request with actor metadata
+      const recentLogs = await AuditLog.find({
+        adminId: req.user._id,
+        createdAt: { $gte: requestStartedAt },
+      });
+
+      const actorRoleLabel = req.user.role === 'admin' ? 'superadmin' : 'staff';
+      const roleTitle =
+        req.user.role === 'admin'
+          ? req.user.staffRoleTitle || 'Super Administrator'
+          : req.user.staffRoleTitle || 'Staff Operator';
+
+      if (recentLogs.length > 0) {
+        await AuditLog.updateMany(
+          { _id: { $in: recentLogs.map((l) => l._id) } },
+          {
+            $set: {
+              adminName: req.user.name || '',
+              adminEmail: req.user.email || req.user.phone || '',
+              actorRole: actorRoleLabel,
+              staffRoleTitle: roleTitle,
+              ipAddress: req.ip || '',
+            },
+          }
+        );
+        return;
+      }
+
+      // Fallback auto-audit if controller didn't explicitly call AuditLog.create
+      const sanitizedBody = { ...(req.body || {}) };
+      delete sanitizedBody.password;
+      delete sanitizedBody.currentPassword;
+      delete sanitizedBody.newPassword;
+      delete sanitizedBody.keySecret;
+      delete sanitizedBody.webhookSecret;
+
+      await AuditLog.create({
+        adminId: req.user._id,
+        adminName: req.user.name || '',
+        adminEmail: req.user.email || req.user.phone || '',
+        actorRole: actorRoleLabel,
+        staffRoleTitle: roleTitle,
+        action: `${req.method}_${req.path.replace(/^\/+/, '').replace(/\//g, '_').toUpperCase()}`,
+        targetType: 'system',
+        targetId: req.params?.id || req.user._id,
+        details: {
+          method: req.method,
+          endpoint: req.originalUrl,
+          changes: sanitizedBody,
+        },
+        ipAddress: req.ip || '',
+      });
+    } catch (err) {
+      console.warn('Auto-audit middleware warning:', err.message);
+    }
+  });
+
+  next();
+};
+
+module.exports = { protect, optionalProtect, authorize, requirePermission, auditAdminMutations };

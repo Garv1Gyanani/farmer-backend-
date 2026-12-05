@@ -29,10 +29,19 @@ const userSchema = new mongoose.Schema(
     },
     role: {
       type: String,
-      enum: ['farmer', 'agent', 'provider', 'admin'],
+      enum: ['farmer', 'agent', 'provider', 'admin', 'staff'],
       required: [true, 'Role is required'],
       default: 'farmer',
       index: true,
+    },
+    staffRoleTitle: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    accessPermissions: {
+      type: [String],
+      default: [],
     },
     status: {
       type: String,
