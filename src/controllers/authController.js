@@ -696,8 +696,28 @@ const updateProfile = async (req, res, next) => {
       const updateData = {};
       if (entName) updateData.enterpriseName = entName;
       if (cat) updateData.primaryCategory = cat;
+      if (req.body.coverageRadiusKm !== undefined) {
+        updateData.coverageRadiusKm = Number(req.body.coverageRadiusKm) || 25;
+      }
+      if (req.body.preferences && typeof req.body.preferences === 'object') {
+        const pref = req.body.preferences;
+        if (pref.jobAlerts !== undefined) updateData['preferences.jobAlerts'] = Boolean(pref.jobAlerts);
+        if (pref.payoutReceipts !== undefined) updateData['preferences.payoutReceipts'] = Boolean(pref.payoutReceipts);
+        if (pref.smsDispatchUpdates !== undefined) {
+          updateData['preferences.smsDispatchUpdates'] = Boolean(pref.smsDispatchUpdates);
+        }
+        if (Array.isArray(pref.operatingDays) && pref.operatingDays.length > 0) {
+          updateData['preferences.operatingDays'] = pref.operatingDays.map((d) => String(d).trim());
+        }
+        if (pref.operatingStartHour) {
+          updateData['preferences.operatingStartHour'] = String(pref.operatingStartHour).trim();
+        }
+        if (pref.operatingEndHour) {
+          updateData['preferences.operatingEndHour'] = String(pref.operatingEndHour).trim();
+        }
+      }
       if (Object.keys(updateData).length > 0) {
-        await ProviderProfile.findOneAndUpdate({ userId: user._id }, updateData);
+        await ProviderProfile.findOneAndUpdate({ userId: user._id }, { $set: updateData });
       }
     }
 

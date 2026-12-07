@@ -4,6 +4,7 @@ const Service = require('../models/Service');
 const FarmerProfile = require('../models/FarmerProfile');
 const Review = require('../models/Review');
 const ProviderProfile = require('../models/ProviderProfile');
+const { hasLinkedBankAccount } = require('../services/dispatchMatcher');
 const Wallet = require('../models/Wallet');
 const Transaction = require('../models/Transaction');
 const SystemSetting = require('../models/SystemSetting');
@@ -111,6 +112,16 @@ const addToCart = async (req, res, next) => {
     const service = await Service.findById(serviceId);
     if (!service) {
       return res.status(404).json({ success: false, message: 'Service not found.' });
+    }
+
+    if (service.providerId) {
+      const provProfile = await ProviderProfile.findOne({ userId: service.providerId }).select('bankDetails kycStatus');
+      if (!hasLinkedBankAccount(provProfile) || provProfile.kycStatus !== 'approved') {
+        return res.status(400).json({
+          success: false,
+          message: 'This service provider is currently unavailable for bookings (settlement account or verification pending).',
+        });
+      }
     }
 
     const units = Number(acreage) || 5;
@@ -271,6 +282,16 @@ const checkout = async (req, res, next) => {
       const service = await Service.findById(serviceId);
       if (!service) {
         return res.status(404).json({ success: false, message: 'Service not found.' });
+      }
+
+      if (service.providerId) {
+        const provProfile = await ProviderProfile.findOne({ userId: service.providerId }).select('bankDetails kycStatus');
+        if (!hasLinkedBankAccount(provProfile) || provProfile.kycStatus !== 'approved') {
+          return res.status(400).json({
+            success: false,
+            message: 'This service provider is currently unavailable for bookings (settlement account or verification pending).',
+          });
+        }
       }
 
       const units = Number(acreage) || 3;

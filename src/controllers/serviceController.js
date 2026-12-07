@@ -1,16 +1,35 @@
 const Category = require('../models/Category');
 const Service = require('../models/Service');
 const ProviderProfile = require('../models/ProviderProfile');
+const { BANK_AND_KYC_READY_QUERY } = require('../services/dispatchMatcher');
+
+/**
+ * Return the set of provider userIds whose KYC is approved AND settlement bank account is linked.
+ * Platform/Admin-created services (providerId == null) remain unaffected.
+ */
+async function getEligibleProviderIdFilter() {
+  const eligibleProfiles = await ProviderProfile.find(BANK_AND_KYC_READY_QUERY).select('userId').lean();
+  const eligibleIds = eligibleProfiles.map((p) => p.userId);
+  return { $or: [{ providerId: null }, { providerId: { $exists: false } }, { providerId: { $in: eligibleIds } }] };
+}
 
 // Get categories
 const getCategories = async (req, res, next) => {
   try {
     const categories = await Category.find({ isActive: true }).sort({ order: 1 }).lean();
 
-    // Attach dynamic service count for each category
+    // Attach dynamic service count for each category (only counting eligible provider or platform services)
     const categoryIds = categories.map((c) => c._id);
+    const providerEligibilityFilter = await getEligibleProviderIdFilter();
     const serviceCounts = await Service.aggregate([
-      { $match: { category: { $in: categoryIds }, isActive: true, approvalStatus: { $in: ['approved', null] } } },
+      {
+        $match: {
+          category: { $in: categoryIds },
+          isActive: true,
+          approvalStatus: { $in: ['approved', null] },
+          ...providerEligibilityFilter,
+        },
+      },
       { $group: { _id: '$category', count: { $sum: 1 } } },
     ]);
 
@@ -48,6 +67,12 @@ const getServices = async (req, res, next) => {
       delete query.isActive;
     }
 
+    const isPublicListing = !(all === 'true' || status === 'all' || Boolean(status));
+    const andFilters = [];
+    if (isPublicListing) {
+      andFilters.push(await getEligibleProviderIdFilter());
+    }
+
     if (category) {
       // Find category by slug or id
       const cat = await Category.findOne({
@@ -63,11 +88,17 @@ const getServices = async (req, res, next) => {
     }
 
     if (search) {
-      query.$or = [
-        { title: new RegExp(search, 'i') },
-        { description: new RegExp(search, 'i') },
-        { machineryType: new RegExp(search, 'i') },
-      ];
+      andFilters.push({
+        $or: [
+          { title: new RegExp(search, 'i') },
+          { description: new RegExp(search, 'i') },
+          { machineryType: new RegExp(search, 'i') },
+        ],
+      });
+    }
+
+    if (andFilters.length > 0) {
+      query.$and = andFilters;
     }
 
     let sortOptions = { isFeatured: -1, createdAt: -1 };
@@ -100,9 +131,10 @@ const getServiceById = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Service not found.' });
     }
 
-    // Find count of online providers offering this machinery
+    // Find count of online, bank-linked, KYC-approved providers offering machinery
     const nearbyProvidersCount = await ProviderProfile.countDocuments({
       isOnline: true,
+      ...BANK_AND_KYC_READY_QUERY,
       'machineryFleet.isAvailable': true,
     });
 

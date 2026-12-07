@@ -6,6 +6,24 @@ const { STATUS } = require('./bookingStateMachine');
 
 const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/**
+ * Verify whether a ProviderProfile has a valid linked settlement bank account
+ * (non-empty Account Number and IFSC code).
+ */
+function hasLinkedBankAccount(profile) {
+  const b = profile?.bankDetails;
+  if (!b) return false;
+  const accountNumber = String(b.accountNumber || '').trim();
+  const ifsc = String(b.ifsc || '').trim();
+  return accountNumber.length > 0 && ifsc.length > 0;
+}
+
+const BANK_AND_KYC_READY_QUERY = {
+  kycStatus: 'approved',
+  'bankDetails.accountNumber': { $exists: true, $nin: ['', null] },
+  'bankDetails.ifsc': { $exists: true, $nin: ['', null] },
+};
+
 async function isBroadcastToAllProvidersEnabled() {
   const setting = await SystemSetting.findOne({ key: 'booking_config' }).lean();
   return Boolean(setting?.value?.broadcastToAllProviders);
@@ -103,7 +121,30 @@ async function buildPendingDispatchQuery(providerUserId, profile) {
  * Validate whether a provider is eligible to accept a pending dispatch.
  */
 async function canProviderAcceptBooking(booking, providerUserId, profile) {
-  if (!profile || !profile.isOnline) {
+  if (!profile) {
+    return {
+      allowed: false,
+      message: 'Provider profile not found.',
+    };
+  }
+
+  if (!hasLinkedBankAccount(profile)) {
+    return {
+      allowed: false,
+      message:
+        'Settlement bank account not linked. Please link your bank account (Account Number & IFSC) in Account & Profile before providing any services.',
+    };
+  }
+
+  if (profile.kycStatus !== 'approved') {
+    return {
+      allowed: false,
+      message:
+        'Your provider account must be approved by Admin before accepting or providing any services.',
+    };
+  }
+
+  if (!profile.isOnline) {
     return {
       allowed: false,
       message: 'You are currently Offline. Toggle Online to accept new dispatch requests.',
@@ -140,11 +181,18 @@ async function canProviderAcceptBooking(booking, providerUserId, profile) {
  */
 async function getMatchingOnlineProviderIdsForBooking(booking) {
   if (booking.providerId) {
-    return [booking.providerId];
+    const directProfile = await ProviderProfile.findOne({
+      userId: booking.providerId,
+      ...BANK_AND_KYC_READY_QUERY,
+    }).select('userId');
+    return directProfile ? [booking.providerId] : [];
   }
 
   if (await isBroadcastToAllProvidersEnabled()) {
-    const allOnline = await ProviderProfile.find({ isOnline: true })
+    const allOnline = await ProviderProfile.find({
+      isOnline: true,
+      ...BANK_AND_KYC_READY_QUERY,
+    })
       .select('userId')
       .limit(200);
     return allOnline.map((p) => p.userId);
@@ -186,6 +234,7 @@ async function getMatchingOnlineProviderIdsForBooking(booking) {
 
   const matchingProfiles = await ProviderProfile.find({
     isOnline: true,
+    ...BANK_AND_KYC_READY_QUERY,
     $or: orClauses,
   })
     .select('userId')
@@ -195,6 +244,8 @@ async function getMatchingOnlineProviderIdsForBooking(booking) {
 }
 
 module.exports = {
+  hasLinkedBankAccount,
+  BANK_AND_KYC_READY_QUERY,
   getProviderMatchingCategoryIds,
   buildPendingDispatchQuery,
   canProviderAcceptBooking,

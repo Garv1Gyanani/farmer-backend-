@@ -23,6 +23,7 @@ const {
 } = require('../services/notificationService');
 const { settleBooking } = require('../services/bookingSettlement');
 const {
+  hasLinkedBankAccount,
   buildPendingDispatchQuery,
   canProviderAcceptBooking,
 } = require('../services/dispatchMatcher');
@@ -42,10 +43,17 @@ const getProviderDashboard = async (req, res, next) => {
     }
 
     const wallet = await Wallet.findOne({ userId: req.user._id });
+    const bankLinked = hasLinkedBankAccount(profile);
+    const kycApproved = profile.kycStatus === 'approved';
 
-    // Urgent requests: only broadcast category-matched / owned waiting dispatches when ONLINE
+    if (profile.isOnline && (!bankLinked || !kycApproved)) {
+      profile.isOnline = false;
+      await profile.save();
+    }
+
+    // Urgent requests: only broadcast category-matched / owned waiting dispatches when ONLINE, KYC-approved, and bank-linked
     let urgentRequests = [];
-    if (profile.isOnline) {
+    if (profile.isOnline && bankLinked && kycApproved) {
       const dispatchQuery = await buildPendingDispatchQuery(req.user._id, profile);
       urgentRequests = await Booking.find(dispatchQuery)
         .populate('serviceId', 'title machineryType pricingModel basePrice')
@@ -102,6 +110,8 @@ const getProviderDashboard = async (req, res, next) => {
       success: true,
       data: {
         isOnline: profile.isOnline,
+        hasBankLinked: bankLinked,
+        bankDetails: profile.bankDetails || {},
         contractorId: profile.contractorId,
         enterpriseName: profile.enterpriseName,
         metrics: {
@@ -133,7 +143,38 @@ const toggleOnlineStatus = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Provider profile not found.' });
     }
 
-    profile.isOnline = isOnline !== undefined ? Boolean(isOnline) : !profile.isOnline;
+    const targetOnline = isOnline !== undefined ? Boolean(isOnline) : !profile.isOnline;
+
+    if (targetOnline) {
+      if (!hasLinkedBankAccount(profile)) {
+        if (profile.isOnline) {
+          profile.isOnline = false;
+          await profile.save();
+        }
+        return res.status(403).json({
+          success: false,
+          code: 'BANK_ACCOUNT_REQUIRED',
+          message:
+            'Settlement bank account not linked. Please link your bank account (Account Number & IFSC) in Account & Profile before going Online to provide services.',
+          isOnline: false,
+        });
+      }
+      if (profile.kycStatus !== 'approved') {
+        if (profile.isOnline) {
+          profile.isOnline = false;
+          await profile.save();
+        }
+        return res.status(403).json({
+          success: false,
+          code: 'KYC_APPROVAL_REQUIRED',
+          message:
+            'Your service provider account must be approved by Admin before going Online to provide services.',
+          isOnline: false,
+        });
+      }
+    }
+
+    profile.isOnline = targetOnline;
     await profile.save();
 
     const io = req.app.get('io');
@@ -218,13 +259,18 @@ const addMachinery = async (req, res, next) => {
 const getJobs = async (req, res, next) => {
   try {
     const { tab } = req.query; // 'new_requests', 'ongoing', 'completed'
-    const profile = await ProviderProfile.findOne({ userId: req.user._id }).select('isOnline primaryCategory');
-    const isOnline = profile ? Boolean(profile.isOnline) : false;
+    const profile = await ProviderProfile.findOne({ userId: req.user._id }).select(
+      'isOnline primaryCategory serviceCategories kycStatus bankDetails'
+    );
+    const bankLinked = hasLinkedBankAccount(profile);
+    const kycApproved = profile?.kycStatus === 'approved';
+    const isOnline = profile ? Boolean(profile.isOnline && bankLinked && kycApproved) : false;
 
     if (tab === 'new_requests' && !isOnline) {
       return res.status(200).json({
         success: true,
         isOnline: false,
+        hasBankLinked: bankLinked,
         count: 0,
         jobs: [],
       });
@@ -291,7 +337,9 @@ const acceptJob = async (req, res, next) => {
       });
     }
 
-    const providerProfile = await ProviderProfile.findOne({ userId: req.user._id }).select('isOnline primaryCategory');
+    const providerProfile = await ProviderProfile.findOne({ userId: req.user._id }).select(
+      'isOnline primaryCategory serviceCategories kycStatus bankDetails'
+    );
     const eligibility = await canProviderAcceptBooking(existing, req.user._id, providerProfile);
     if (!eligibility.allowed) {
       return res.status(400).json({
@@ -438,6 +486,15 @@ const updateJobStatus = async (req, res, next) => {
     const { bookingId } = req.params;
     const { status, note } = req.body;
 
+    const providerProfile = await ProviderProfile.findOne({ userId: req.user._id }).select('bankDetails kycStatus');
+    if (!hasLinkedBankAccount(providerProfile)) {
+      return res.status(403).json({
+        success: false,
+        code: 'BANK_ACCOUNT_REQUIRED',
+        message: 'You must link your settlement bank account before starting or providing any service.',
+      });
+    }
+
     if (status && status !== STATUS.IN_PROGRESS) {
       return res.status(400).json({
         success: false,
@@ -480,6 +537,15 @@ const verifyStartOtp = async (req, res, next) => {
   try {
     const { bookingId } = req.params;
     const { otp } = req.body;
+
+    const providerProfile = await ProviderProfile.findOne({ userId: req.user._id }).select('bankDetails kycStatus');
+    if (!hasLinkedBankAccount(providerProfile)) {
+      return res.status(403).json({
+        success: false,
+        code: 'BANK_ACCOUNT_REQUIRED',
+        message: 'You must link your settlement bank account before starting or providing any service.',
+      });
+    }
 
     const bookingDoc = await Booking.findOne({ _id: bookingId, providerId: req.user._id });
     if (!bookingDoc) {
@@ -924,6 +990,11 @@ const submitProviderOnboarding = async (req, res, next) => {
       equipmentRcFileUrl,
       bankPassbookFileName,
       bankPassbookFileUrl,
+      bankAccountHolder,
+      bankName,
+      bankAccountNumber,
+      bankIfsc,
+      bankDetails,
       additionalDocuments,
       serviceDocuments,
     } = req.body;
@@ -1057,6 +1128,18 @@ const submitProviderOnboarding = async (req, res, next) => {
       }
     }
 
+    const incomingAccNum = String(bankAccountNumber || bankDetails?.accountNumber || '').trim();
+    const incomingIfsc = String(bankIfsc || bankDetails?.ifsc || '').trim().toUpperCase();
+    if (incomingAccNum && incomingIfsc) {
+      profile.bankDetails = {
+        accountHolder: String(bankAccountHolder || bankDetails?.accountHolder || user.name || '').trim(),
+        accountNumber: incomingAccNum,
+        ifsc: incomingIfsc,
+        bankName: String(bankName || bankDetails?.bankName || 'Commercial Bank').trim(),
+        isVerified: false,
+      };
+    }
+
     await profile.save();
 
     // Broadcast live event to Admin Panel
@@ -1106,6 +1189,11 @@ const submitKycDocumentsLater = async (req, res, next) => {
       equipmentRcFileUrl,
       bankPassbookFileName,
       bankPassbookFileUrl,
+      bankAccountHolder,
+      bankName,
+      bankAccountNumber,
+      bankIfsc,
+      bankDetails,
       additionalDocuments,
       serviceDocuments,
     } = req.body;
@@ -1192,14 +1280,19 @@ const saveBankDetails = async (req, res, next) => {
     }
 
     profile.bankDetails = {
-      accountHolder: accountHolder || req.user.name,
+      accountHolder: (accountHolder || req.user.name || '').trim(),
       accountNumber: accountNumber.trim(),
       ifsc: ifsc.trim().toUpperCase(),
-      bankName: bankName || 'Bank',
+      bankName: (bankName || 'Bank').trim(),
       isVerified: false,
     };
 
     await profile.save();
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('provider_updated', { providerId: profile._id, userId: req.user._id });
+    }
 
     res.status(200).json({
       success: true,
@@ -1251,7 +1344,17 @@ const createProviderService = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Provider profile not found.' });
     }
 
-    // REQUIREMENT: Provider can only add services AFTER KYC documents are added
+    // REQUIREMENT 1: Settlement bank account must be linked before providing/listing any services
+    if (!hasLinkedBankAccount(profile)) {
+      return res.status(403).json({
+        success: false,
+        code: 'BANK_ACCOUNT_REQUIRED',
+        message:
+          'Settlement bank account not linked. Please link your bank account (Account Number & IFSC) in Account & Profile before adding or providing any services.',
+      });
+    }
+
+    // REQUIREMENT 2: Provider can only add services AFTER KYC documents are added
     const docs = profile.kycDocuments || [];
     if (docs.length === 0) {
       return res.status(403).json({

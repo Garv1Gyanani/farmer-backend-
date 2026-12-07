@@ -374,10 +374,18 @@ const getFarmerHomeFeed = async (req, res, next) => {
     // 3. Service Categories with count
     const Category = require('../models/Category');
     const Service = require('../models/Service');
-    const categories = await Category.find().sort({ order: 1 });
+    const ProviderProfile = require('../models/ProviderProfile');
+    const { BANK_AND_KYC_READY_QUERY } = require('../services/dispatchMatcher');
+    const categories = await Category.find({ isActive: true }).sort({ order: 1 });
 
-    // 4. Featured nearby services
-    const featuredServices = await Service.find({ isAvailable: true })
+    // 4. Featured nearby services (only platform services or approved bank-linked providers)
+    const eligibleProfiles = await ProviderProfile.find(BANK_AND_KYC_READY_QUERY).select('userId').lean();
+    const eligibleProviderIds = eligibleProfiles.map((p) => p.userId);
+    const featuredServices = await Service.find({
+      isActive: true,
+      approvalStatus: { $in: ['approved', null] },
+      $or: [{ providerId: null }, { providerId: { $exists: false } }, { providerId: { $in: eligibleProviderIds } }],
+    })
       .populate('category')
       .limit(6);
 

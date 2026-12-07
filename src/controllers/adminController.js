@@ -2,6 +2,7 @@ const User = require('../models/User');
 const FarmerProfile = require('../models/FarmerProfile');
 const AgentProfile = require('../models/AgentProfile');
 const ProviderProfile = require('../models/ProviderProfile');
+const { hasLinkedBankAccount } = require('../services/dispatchMatcher');
 const Booking = require('../models/Booking');
 const PayoutRequest = require('../models/PayoutRequest');
 const Transaction = require('../models/Transaction');
@@ -251,10 +252,23 @@ const processVerification = async (req, res, next) => {
     }
 
     if (action === 'approve') {
+      if (userRole === 'provider' && !hasLinkedBankAccount(targetProfile)) {
+        return res.status(400).json({
+          success: false,
+          code: 'BANK_ACCOUNT_REQUIRED',
+          message:
+            'Cannot approve service provider: Settlement bank account is not linked yet. Ask the provider to link their Bank Account Number and IFSC first (or use "Request Info").',
+        });
+      }
+
       targetProfile.kycStatus = 'approved';
       targetProfile.kycVerifiedAt = new Date();
       targetProfile.kycRejectionReason = '';
       user.status = 'active';
+
+      if (userRole === 'provider' && targetProfile.bankDetails) {
+        targetProfile.bankDetails.isVerified = true;
+      }
 
       // Mark all documents approved
       if (targetProfile.kycDocuments) {
@@ -577,6 +591,19 @@ const toggleUserStatus = async (req, res, next) => {
     }
 
     const targetStatus = status === 'approved' ? 'active' : status;
+
+    if (targetStatus === 'active' && user.role === 'provider') {
+      const provProfile = await ProviderProfile.findOne({ userId: user._id });
+      if (!hasLinkedBankAccount(provProfile)) {
+        return res.status(400).json({
+          success: false,
+          code: 'BANK_ACCOUNT_REQUIRED',
+          message:
+            'Cannot activate or approve service provider without a linked settlement bank account (Account Number & IFSC).',
+        });
+      }
+    }
+
     user.status = targetStatus;
     await user.save();
 
@@ -586,8 +613,13 @@ const toggleUserStatus = async (req, res, next) => {
       } else if (user.role === 'agent') {
         await AgentProfile.updateOne({ userId: user._id }, { kycStatus: 'approved', kycVerifiedAt: new Date() });
       } else if (user.role === 'provider') {
-        await ProviderProfile.updateOne({ userId: user._id }, { kycStatus: 'approved', kycVerifiedAt: new Date() });
+        await ProviderProfile.updateOne(
+          { userId: user._id },
+          { kycStatus: 'approved', kycVerifiedAt: new Date(), 'bankDetails.isVerified': true }
+        );
       }
+    } else if (user.role === 'provider') {
+      await ProviderProfile.updateOne({ userId: user._id }, { isOnline: false });
     }
 
     await AuditLog.create({
@@ -658,6 +690,22 @@ const assignBookingProvider = async (req, res, next) => {
     const providerUser = await User.findOne({ _id: providerId, role: 'provider' });
     if (!providerUser) {
       return res.status(404).json({ success: false, message: 'Service provider not found.' });
+    }
+
+    const providerProfile = await ProviderProfile.findOne({ userId: providerUser._id });
+    if (!hasLinkedBankAccount(providerProfile)) {
+      return res.status(400).json({
+        success: false,
+        code: 'BANK_ACCOUNT_REQUIRED',
+        message: `Cannot assign booking to ${providerUser.name}: Settlement bank account is not linked.`,
+      });
+    }
+    if (providerProfile.kycStatus !== 'approved' || providerUser.status !== 'active') {
+      return res.status(400).json({
+        success: false,
+        code: 'PROVIDER_NOT_APPROVED',
+        message: `Cannot assign booking to ${providerUser.name}: Provider account is not approved/active.`,
+      });
     }
 
     const existing = await Booking.findById(id).populate('serviceId', 'title machineryType');
@@ -795,6 +843,22 @@ const resolveBookingDispute = async (req, res, next) => {
       const replacementUser = await User.findOne({ _id: providerId, role: 'provider' });
       if (!replacementUser) {
         return res.status(404).json({ success: false, message: 'Selected replacement provider not found.' });
+      }
+
+      const replacementProfile = await ProviderProfile.findOne({ userId: replacementUser._id });
+      if (!hasLinkedBankAccount(replacementProfile)) {
+        return res.status(400).json({
+          success: false,
+          code: 'BANK_ACCOUNT_REQUIRED',
+          message: `Cannot assign replacement provider ${replacementUser.name}: Settlement bank account is not linked.`,
+        });
+      }
+      if (replacementProfile.kycStatus !== 'approved' || replacementUser.status !== 'active') {
+        return res.status(400).json({
+          success: false,
+          code: 'PROVIDER_NOT_APPROVED',
+          message: `Cannot assign replacement provider ${replacementUser.name}: Provider account is not approved/active.`,
+        });
       }
 
       const oldProviderId = booking.providerId ? String(booking.providerId) : null;
@@ -1279,6 +1343,26 @@ const createOrUpdateService = async (req, res, next) => {
       if (req.body.approvalStatus !== undefined) service.approvalStatus = req.body.approvalStatus;
       if (req.body.rejectionReason !== undefined) service.rejectionReason = req.body.rejectionReason;
 
+      if (service.providerId && (service.isActive === true || service.approvalStatus === 'approved')) {
+        const provProfile = await ProviderProfile.findOne({ userId: service.providerId });
+        if (!hasLinkedBankAccount(provProfile)) {
+          return res.status(400).json({
+            success: false,
+            code: 'BANK_ACCOUNT_REQUIRED',
+            message:
+              'Cannot approve or activate service: The service provider has not linked a settlement bank account.',
+          });
+        }
+        if (provProfile.kycStatus !== 'approved') {
+          return res.status(400).json({
+            success: false,
+            code: 'PROVIDER_NOT_APPROVED',
+            message:
+              'Cannot approve or activate service: The service provider account is not yet approved.',
+          });
+        }
+      }
+
       await service.save();
 
       await AuditLog.create({
@@ -1396,6 +1480,26 @@ const reviewServiceApproval = async (req, res, next) => {
     const service = await Service.findById(id).populate('category');
     if (!service) {
       return res.status(404).json({ success: false, message: 'Service not found.' });
+    }
+
+    if (approvalStatus === 'approved' && service.providerId) {
+      const provProfile = await ProviderProfile.findOne({ userId: service.providerId });
+      if (!hasLinkedBankAccount(provProfile)) {
+        return res.status(400).json({
+          success: false,
+          code: 'BANK_ACCOUNT_REQUIRED',
+          message:
+            'Cannot approve service: The service provider has not linked a settlement bank account (Account Number & IFSC).',
+        });
+      }
+      if (provProfile.kycStatus !== 'approved') {
+        return res.status(400).json({
+          success: false,
+          code: 'PROVIDER_NOT_APPROVED',
+          message:
+            'Cannot approve service: Please verify and approve the service provider account first.',
+        });
+      }
     }
 
     service.approvalStatus = approvalStatus;
@@ -2540,11 +2644,32 @@ const createProvider = async (req, res, next) => {
       regPlateNumber = 'PB-10-AZ-1122',
       horsepower = 55,
       kycStatus = 'approved',
+      bankAccountHolder,
+      bankName,
+      bankAccountNumber,
+      bankIfsc,
+      bankDetails,
     } = req.body;
 
     if (!name || !phone || !enterpriseName) {
       return res.status(400).json({ success: false, message: 'Owner name, phone, and enterprise name are required.' });
     }
+
+    const cleanBankAcc = String(bankAccountNumber || bankDetails?.accountNumber || '').trim();
+    const cleanBankIfsc = String(bankIfsc || bankDetails?.ifsc || '').trim().toUpperCase();
+    const hasBank = cleanBankAcc.length > 0 && cleanBankIfsc.length > 0;
+
+    if (kycStatus === 'approved' && !hasBank) {
+      return res.status(400).json({
+        success: false,
+        code: 'BANK_ACCOUNT_REQUIRED',
+        message:
+          'Settlement bank account details (Account Number & IFSC) are required to onboard an approved service provider.',
+      });
+    }
+
+    const effectiveKycStatus = hasBank ? kycStatus : 'pending';
+    const effectiveUserStatus = effectiveKycStatus === 'approved' ? 'active' : 'pending_verification';
 
     const cleanPhone = phone.trim().startsWith('+91') ? phone.trim() : `+91${phone.trim().replace(/^0+/, '')}`;
 
@@ -2559,7 +2684,7 @@ const createProvider = async (req, res, next) => {
       email: email ? email.trim().toLowerCase() : '',
       password,
       role: 'provider',
-      status: 'active',
+      status: effectiveUserStatus,
       isPhoneVerified: true,
     });
 
@@ -2583,9 +2708,18 @@ const createProvider = async (req, res, next) => {
       enterpriseName: enterpriseName.trim(),
       primaryCategory,
       coverageRadiusKm: Number(coverageRadiusKm) || 25,
-      fleet,
-      isOnline: true,
-      kycStatus,
+      machineryFleet: fleet,
+      isOnline: hasBank && effectiveKycStatus === 'approved',
+      kycStatus: effectiveKycStatus,
+      bankDetails: hasBank
+        ? {
+            accountHolder: String(bankAccountHolder || bankDetails?.accountHolder || name || '').trim(),
+            accountNumber: cleanBankAcc,
+            ifsc: cleanBankIfsc,
+            bankName: String(bankName || bankDetails?.bankName || 'Commercial Bank').trim(),
+            isVerified: effectiveKycStatus === 'approved',
+          }
+        : undefined,
     });
 
     await Wallet.create({
@@ -2627,11 +2761,84 @@ const createProvider = async (req, res, next) => {
 const updateProvider = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, phone, email, status, enterpriseName, coverageRadiusKm, isOnline, kycStatus } = req.body;
+    const {
+      name,
+      phone,
+      email,
+      status,
+      enterpriseName,
+      coverageRadiusKm,
+      isOnline,
+      kycStatus,
+      bankAccountHolder,
+      bankName,
+      bankAccountNumber,
+      bankIfsc,
+      bankDetails,
+    } = req.body;
 
     const user = await User.findById(id);
     if (!user || user.role !== 'provider') {
       return res.status(404).json({ success: false, message: 'Provider not found.' });
+    }
+
+    let profile = await ProviderProfile.findOne({ userId: user._id });
+    if (profile) {
+      const incomingAcc =
+        bankAccountNumber !== undefined
+          ? String(bankAccountNumber).trim()
+          : bankDetails?.accountNumber !== undefined
+          ? String(bankDetails.accountNumber).trim()
+          : undefined;
+      const incomingIfsc =
+        bankIfsc !== undefined
+          ? String(bankIfsc).trim().toUpperCase()
+          : bankDetails?.ifsc !== undefined
+          ? String(bankDetails.ifsc).trim().toUpperCase()
+          : undefined;
+      const incomingHolder =
+        bankAccountHolder !== undefined
+          ? String(bankAccountHolder).trim()
+          : bankDetails?.accountHolder !== undefined
+          ? String(bankDetails.accountHolder).trim()
+          : undefined;
+      const incomingBankName =
+        bankName !== undefined
+          ? String(bankName).trim()
+          : bankDetails?.bankName !== undefined
+          ? String(bankDetails.bankName).trim()
+          : undefined;
+
+      if (
+        incomingAcc !== undefined ||
+        incomingIfsc !== undefined ||
+        incomingHolder !== undefined ||
+        incomingBankName !== undefined
+      ) {
+        profile.bankDetails = {
+          accountHolder: incomingHolder ?? profile.bankDetails?.accountHolder ?? user.name,
+          accountNumber: incomingAcc ?? profile.bankDetails?.accountNumber ?? '',
+          ifsc: incomingIfsc ?? profile.bankDetails?.ifsc ?? '',
+          bankName: incomingBankName ?? profile.bankDetails?.bankName ?? '',
+          isVerified: Boolean(profile.bankDetails?.isVerified),
+        };
+      }
+    }
+
+    const bankReady = hasLinkedBankAccount(profile);
+    const wantsApproval =
+      kycStatus === 'approved' ||
+      status === 'active' ||
+      status === 'approved' ||
+      Boolean(isOnline) === true;
+
+    if (wantsApproval && !bankReady) {
+      return res.status(400).json({
+        success: false,
+        code: 'BANK_ACCOUNT_REQUIRED',
+        message:
+          'Cannot approve, activate, or set online a service provider without a linked settlement bank account (Account Number & IFSC).',
+      });
     }
 
     if (name) user.name = name.trim();
@@ -2640,15 +2847,20 @@ const updateProvider = async (req, res, next) => {
       user.phone = cleanPhone;
     }
     if (email !== undefined) user.email = email.trim().toLowerCase();
-    if (status) user.status = status;
+    if (status) user.status = status === 'approved' ? 'active' : status;
     await user.save();
 
-    let profile = await ProviderProfile.findOne({ userId: user._id });
     if (profile) {
       if (enterpriseName) profile.enterpriseName = enterpriseName.trim();
       if (coverageRadiusKm !== undefined) profile.coverageRadiusKm = Number(coverageRadiusKm);
-      if (isOnline !== undefined) profile.isOnline = Boolean(isOnline);
-      if (kycStatus) profile.kycStatus = kycStatus;
+      if (isOnline !== undefined) profile.isOnline = bankReady ? Boolean(isOnline) : false;
+      if (!bankReady) profile.isOnline = false;
+      if (kycStatus) {
+        profile.kycStatus = kycStatus;
+        if (kycStatus === 'approved' && profile.bankDetails) {
+          profile.bankDetails.isVerified = true;
+        }
+      }
       await profile.save();
     }
 

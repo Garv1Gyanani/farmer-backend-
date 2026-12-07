@@ -84,6 +84,17 @@ const providerProfileSchema = new mongoose.Schema(
       bankName: { type: String, default: '' },
       isVerified: { type: Boolean, default: false },
     },
+    preferences: {
+      jobAlerts: { type: Boolean, default: true },
+      payoutReceipts: { type: Boolean, default: true },
+      smsDispatchUpdates: { type: Boolean, default: true },
+      operatingDays: {
+        type: [String],
+        default: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
+      },
+      operatingStartHour: { type: String, default: '06:00 AM' },
+      operatingEndHour: { type: String, default: '06:00 PM' },
+    },
     metrics: {
       acceptanceRate: { type: Number, default: 98.0 },
       rating: { type: Number, default: 4.9 },
