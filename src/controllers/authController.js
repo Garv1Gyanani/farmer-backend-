@@ -667,7 +667,7 @@ const updateProfile = async (req, res, next) => {
     const user = await User.findById(req.user._id);
 
     if (name) user.name = name.trim();
-    if (email) user.email = email.trim().toLowerCase();
+    if (email !== undefined) user.email = String(email).trim().toLowerCase();
     if (preferredLanguage) user.preferredLanguage = preferredLanguage;
     if (avatarUrl) user.avatarUrl = avatarUrl;
 

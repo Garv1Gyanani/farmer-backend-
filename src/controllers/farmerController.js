@@ -87,8 +87,17 @@ const updateFarmDetails = async (req, res, next) => {
 // Add parcel
 const addParcel = async (req, res, next) => {
   try {
-    const { name, acreage, soilType, irrigationSource, approachRoadNotes, latitude, longitude } =
-      req.body;
+    const {
+      name,
+      acreage,
+      soilType,
+      irrigationSource,
+      cropType,
+      gpsAddress,
+      approachRoadNotes,
+      latitude,
+      longitude,
+    } = req.body;
 
     if (!name || !acreage) {
       return res.status(400).json({ success: false, message: 'Parcel name and acreage are required.' });
@@ -104,14 +113,20 @@ const addParcel = async (req, res, next) => {
       acreage: Number(acreage),
       soilType: soilType || 'Alluvial',
       irrigationSource: irrigationSource || 'Tubewell',
+      cropType: cropType || '',
+      gpsAddress: gpsAddress || '',
       approachRoadNotes: approachRoadNotes || '',
     };
 
-    if (latitude && longitude) {
-      newParcel.coordinates = {
-        type: 'Point',
-        coordinates: [Number(longitude), Number(latitude)],
-      };
+    if (latitude !== undefined && longitude !== undefined && latitude !== null && longitude !== null) {
+      const latNum = Number(latitude);
+      const lngNum = Number(longitude);
+      if (!Number.isNaN(latNum) && !Number.isNaN(lngNum)) {
+        newParcel.coordinates = {
+          type: 'Point',
+          coordinates: [lngNum, latNum],
+        };
+      }
     }
 
     profile.parcels.push(newParcel);
@@ -192,8 +207,19 @@ const uploadKycDocument = async (req, res, next) => {
       });
     }
 
-    profile.kycStatus = 'pending';
-    profile.kycRejectionReason = '';
+    const optionalDocTypes = [
+      'land_record',
+      'cultivation_proof',
+      'farm_doc',
+      'optional_doc',
+      'crop_inspection',
+      'jamabandi',
+    ];
+    const isOptionalDoc = optionalDocTypes.includes(String(type || '').toLowerCase());
+    if (profile.kycStatus !== 'approved' || !isOptionalDoc) {
+      profile.kycStatus = 'pending';
+      profile.kycRejectionReason = '';
+    }
     await profile.save();
 
     // Alert Admin Queue via Socket.IO

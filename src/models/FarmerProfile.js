@@ -5,6 +5,8 @@ const parcelSchema = new mongoose.Schema({
   acreage: { type: Number, required: true },
   soilType: { type: String, default: 'Alluvial' },
   irrigationSource: { type: String, default: 'Tubewell' },
+  cropType: { type: String, default: '' },
+  gpsAddress: { type: String, default: '' },
   approachRoadNotes: { type: String, default: '' },
   coordinates: {
     type: { type: String, enum: ['Point'], default: 'Point' },
